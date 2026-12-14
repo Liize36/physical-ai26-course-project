@@ -1,0 +1,32 @@
+# Image Augmentations axis (V-AUG), Toy Blocks Collection: lighting.
+#
+# Ranges = the evaluation's light ranges (intensity 2500-8000, 3000-6500 K). The collection profile
+# samples a wider range (2000-9000, 2700-7000 K) so the edges are covered too; this spec checks that
+# every 3 x 3 cell of the evaluation range has >= 8 episodes.
+#
+#   bash scripts/toy_blocks/verify.sh <dataset_name>
+
+@prefix cp:   <http://taica.course/cp/ontology#> .
+@prefix spec: <http://taica.course/cp/spec/mine#> .
+
+# The Image Augmentations axis. Each block below adds one lighting requirement to it.
+spec:image_augmentation_axis a cp:ImageAugmentationAxis .
+
+# --- BEGIN LIGHT ---
+spec:image_augmentation_axis cp:hasRequirement spec:rect_light_requirement .
+
+spec:rect_light_requirement a cp:LightingRequirement ;
+    # Must match the dataset column name lighting.rect_light.
+    cp:lightName "rect_light" ;
+
+    # Ranges your data should cover. Numbers, e.g. 2500.0 (not quoted).
+    cp:intensityMin 2500.0 ; cp:intensityMax 8000.0 ;
+    cp:colorTemperatureMin 3000.0 ; cp:colorTemperatureMax 6500.0 ;
+
+    # Number of bins along each range. Whole numbers, e.g. 3.
+    cp:numBinsIntensity 3 ; cp:numBinsColorTemperature 3 ;
+
+    # Minimum number of episodes in each (intensity, temperature) cell.
+    # Whole number, e.g. 2.
+    cp:minEpisodesPerCell 8 .
+# --- END LIGHT ---

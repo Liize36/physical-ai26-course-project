@@ -9,6 +9,7 @@ from isaaclab.utils.math import (
     axis_angle_from_quat,
     matrix_from_quat,
     quat_apply,
+    quat_apply_inverse,
     quat_from_euler_xyz,
     quat_inv,
     quat_mul,
@@ -90,9 +91,36 @@ _DROP_XY_OFFSET_PER_OBJECT: dict[str, tuple[float, float]] = {
     "red_block": (0.03, 0.04),
 }
 
-_SUCCESS_X_RANGE = (-0.12, 0.12)
-_SUCCESS_Y_RANGE = (-0.12, 0.12)
-_SUCCESS_Z_RANGE = (-0.08, 0.08)
+# Success check = the evaluation's ``success`` term (``toys_in_box`` in eval/toy_blocks_collection_eval.py
+# and in the task configuration): every block root inside the storage-box footprint shrunk by 1 cm, in the
+# box's own frame, and 0-11 cm above the box root (the box bottom). The ranges are in the box frame; the
+# box is yawed by 90 degrees, so box x is world y. An episode is recorded only when it passes this test
+# shrunk by a further ``_SUCCESS_MARGIN`` on every side, so no recorded demonstration ends with a block on
+# the rim or just outside a wall, which the evaluation would grade as a failure.
+# (The original state machine checked +-12 cm in world x/y and +-8 cm in z around the box root: it accepted
+# blocks up to 1.5 cm outside the box's side walls and rejected none on the rim.)
+_EVAL_SUCCESS_X_RANGE = (-0.1425, 0.1332)
+_EVAL_SUCCESS_Y_RANGE = (-0.0959, 0.0932)
+_EVAL_SUCCESS_Z_RANGE = (0.0, 0.11)
+_SUCCESS_MARGIN = 0.005
+
+# Early failure: once the arm has moved on to the next block, every block placed before it must still be
+# in the box (plain evaluation ranges, no margin). Checked from this many steps into the next block's
+# first phase on, so a block dropped at the end of the previous phase has landed.
+_EARLY_FAILURE_GRACE_STEPS = 30
+# Env-local z (m) below which a block has fallen off the table (table top ~0.364, box bottom ~0.363).
+_TABLE_FALL_Z = 0.25
+
+# Optional adaptive phases (collection profile ``"state_machine": {"adaptive_phases": true}``): the travel
+# phases below end as soon as the hand has reached its target and stopped in every env, instead of
+# running for their fixed duration. A fixed duration keeps the arm standing still for the rest of the
+# phase, and such pauses give the policy identical observations with different next actions ("wait" or
+# "go"). Phase indices: 1 approach, 4 move above box, 5 lower. The fixed durations stay the upper bound.
+_ADAPTIVE_PHASES = (1, 4, 5)
+_ADAPTIVE_POS_TOL = 0.01  # m, hand to target
+_ADAPTIVE_SPEED_TOL = 0.03  # m/s, hand linear speed
+_ADAPTIVE_HOLD_STEPS = 5  # consecutive steps at the target before the phase ends
+_ADAPTIVE_MIN_STEPS = 15  # never end a phase earlier than this
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -144,6 +172,20 @@ def _yaw_from_quat_wxyz(quat_wxyz: torch.Tensor) -> torch.Tensor:
     siny_cosp = 2.0 * (w * z + x * y)
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
     return torch.atan2(siny_cosp, cosy_cosp)
+
+
+def _blocks_in_box(env, object_names, margin: float = 0.0) -> torch.Tensor:
+    """(num_envs,) bool: every named block passes the evaluation's in-box test, shrunk by ``margin``."""
+    box = env.scene[_STORAGE_BOX_NAME]
+    box_pos_w = box.data.root_pos_w
+    box_quat_w = box.data.root_quat_w
+    inside = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+    ranges = (_EVAL_SUCCESS_X_RANGE, _EVAL_SUCCESS_Y_RANGE, _EVAL_SUCCESS_Z_RANGE)
+    for obj_name in object_names:
+        offset = quat_apply_inverse(box_quat_w, env.scene[obj_name].data.root_pos_w - box_pos_w)
+        for axis, (low, high) in enumerate(ranges):
+            inside &= (offset[:, axis] > low + margin) & (offset[:, axis] < high - margin)
+    return inside
 
 
 def _find_body_index(robot, body_name: str) -> int:
@@ -198,12 +240,19 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._current_object_idx: int = 0
         self._event: int = 0
         self._events_dt: list[int] = list(_PHASE_DURATIONS_PER_OBJECT) * len(_OBJECT_NAMES)
+        self._adaptive_phases: bool = False
+        self._steps_at_target: int = 0
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
     # ------------------------------------------------------------------
 
     def setup(self, env) -> None:
+        # Options of a collection profile (simulator.datagen.collection_profile), if one was applied.
+        options = getattr(env.cfg, "state_machine_options", None) or {}
+        self._adaptive_phases = bool(options.get("adaptive_phases", False))
+        if self._adaptive_phases:
+            print("[ToyBlocksCollectionStateMachine] adaptive phases on: travel phases end once the hand is at its target.")
         robot = env.scene["robot"]
         self._ee_body_idx = _find_body_index(robot, _EE_BODY_NAME)
         joint_names = list(robot.data.joint_names)
@@ -235,50 +284,53 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._rest_ee_pos_w = self._ee_pos_w(robot).clone()
 
     def success_mask(self, env) -> torch.Tensor:
-        """(num_envs,) bool: which envs completed the task."""
-        storage_pos = env.scene[_STORAGE_BOX_NAME].data.root_pos_w - env.scene.env_origins
-        done = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-        for obj_name in _OBJECT_NAMES:
-            obj_pos = env.scene[obj_name].data.root_pos_w - env.scene.env_origins
-            done = torch.logical_and(done, obj_pos[:, 0] < storage_pos[:, 0] + _SUCCESS_X_RANGE[1])
-            done = torch.logical_and(done, obj_pos[:, 0] > storage_pos[:, 0] + _SUCCESS_X_RANGE[0])
-            done = torch.logical_and(done, obj_pos[:, 1] < storage_pos[:, 1] + _SUCCESS_Y_RANGE[1])
-            done = torch.logical_and(done, obj_pos[:, 1] > storage_pos[:, 1] + _SUCCESS_Y_RANGE[0])
-            done = torch.logical_and(done, obj_pos[:, 2] < storage_pos[:, 2] + _SUCCESS_Z_RANGE[1])
-            done = torch.logical_and(done, obj_pos[:, 2] > storage_pos[:, 2] + _SUCCESS_Z_RANGE[0])
-        return done
+        """(num_envs,) bool: which envs completed the task, by the evaluation's test with a safety margin."""
+        return _blocks_in_box(env, _OBJECT_NAMES, margin=_SUCCESS_MARGIN)
 
     def check_success(self, env) -> bool:
         """True when every env completed the task."""
         return bool(self.success_mask(env).all().item())
 
-    def check_early_failure(self, env) -> bool:
-        """True if any already-placed block is outside the box → episode must fail.
+    def failed_mask(self, env) -> torch.Tensor:
+        """(num_envs,) bool: envs whose attempt can no longer succeed (a block placed earlier left the box).
 
-        Only objects the arm has fully finished (index < current) are tested, so
-        a block still mid-air/settling is never falsely flagged. The last block
-        is left to ``check_success`` at episode end.
+        Only blocks the arm has finished with (index < current) are tested, and only from
+        ``_EARLY_FAILURE_GRACE_STEPS`` into the next block's first phase, so a block that is still
+        landing is never flagged. ``scripts/datagen/generate.py`` ends a round early once every env
+        has failed, which saves the time of the remaining blocks.
         """
+        failed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        if self._episode_done:
+            return failed
+        # A block below the table top has fallen off the table (generate.py's own fall check uses world
+        # z < 0, which a block lying on the floor of this scene never reaches).
+        for obj_name in _OBJECT_NAMES:
+            z = env.scene[obj_name].data.root_pos_w[:, 2] - env.scene.env_origins[:, 2]
+            failed |= z < _TABLE_FALL_Z
         n_placed = self._current_object_idx
         if n_placed == 0:
-            return False
-        storage = env.scene[_STORAGE_BOX_NAME].data.root_pos_w - env.scene.env_origins
-        for obj_name in _OBJECT_NAMES[:n_placed]:
-            p = env.scene[obj_name].data.root_pos_w - env.scene.env_origins
-            inside = (
-                (p[:, 0] < storage[:, 0] + _SUCCESS_X_RANGE[1])
-                & (p[:, 0] > storage[:, 0] + _SUCCESS_X_RANGE[0])
-                & (p[:, 1] < storage[:, 1] + _SUCCESS_Y_RANGE[1])
-                & (p[:, 1] > storage[:, 1] + _SUCCESS_Y_RANGE[0])
-                & (p[:, 2] < storage[:, 2] + _SUCCESS_Z_RANGE[1])
-                & (p[:, 2] > storage[:, 2] + _SUCCESS_Z_RANGE[0])
-            )
-            if not bool(inside.all().item()):
-                return True
-        return False
+            return failed
+        if self._event % _PHASES_PER_OBJECT == 0 and self._step_count < _EARLY_FAILURE_GRACE_STEPS:
+            return failed
+        return failed | ~_blocks_in_box(env, _OBJECT_NAMES[:n_placed], margin=0.0)
+
+    def check_early_failure(self, env) -> bool:
+        """True if any env already failed (see :meth:`failed_mask`)."""
+        return bool(self.failed_mask(env).any().item())
 
     def pre_step(self, env) -> None:
         pass
+
+    def _update_target_reached(self, env, target_pos_w: torch.Tensor) -> None:
+        """Adaptive phases: count consecutive steps at which the hand is at ``target_pos_w`` and at rest in every env."""
+        if not self._adaptive_phases or (self._event % _PHASES_PER_OBJECT) not in _ADAPTIVE_PHASES:
+            self._steps_at_target = 0
+            return
+        robot = env.scene["robot"]
+        error = torch.linalg.norm(target_pos_w - self._ee_pos_w(robot), dim=-1)
+        speed = torch.linalg.norm(robot.data.body_lin_vel_w[:, self._ee_body_idx, :], dim=-1)
+        at_target = bool(((error < _ADAPTIVE_POS_TOL) & (speed < _ADAPTIVE_SPEED_TOL)).all().item())
+        self._steps_at_target = self._steps_at_target + 1 if at_target else 0
 
     def get_action(self, env) -> torch.Tensor:
         robot = env.scene["robot"]
@@ -340,6 +392,7 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         else:
             target_pos_w, gripper_cmd = self._phase_retreat(drop_pos_w, num_envs, device)
 
+        self._update_target_reached(env, target_pos_w)
         return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
 
     # ------------------------------------------------------------------
@@ -394,11 +447,18 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
             return
 
         self._step_count += 1
-        if self._step_count < self._events_dt[self._event]:
+        reached_early = (
+            self._adaptive_phases
+            and (self._event % _PHASES_PER_OBJECT) in _ADAPTIVE_PHASES
+            and self._step_count >= _ADAPTIVE_MIN_STEPS
+            and self._steps_at_target >= _ADAPTIVE_HOLD_STEPS
+        )
+        if self._step_count < self._events_dt[self._event] and not reached_early:
             return
 
         self._event += 1
         self._step_count = 0
+        self._steps_at_target = 0
 
         if self._event >= len(self._events_dt):
             self._episode_done = True
@@ -413,6 +473,7 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
 
     def reset(self) -> None:
         self._step_count = 0
+        self._steps_at_target = 0
         self._episode_done = False
         self._event = 0
         self._current_object_idx = 0
@@ -529,6 +590,13 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     @property
     def step_count(self) -> int:
         return self._step_count
+
+    @property
+    def progress(self) -> str:
+        """Where the timeline is, for logs: '<object>:<phase index>' (e.g. 'blue_block:4'), or 'done'."""
+        if self._episode_done:
+            return "done"
+        return f"{_OBJECT_NAMES[self._current_object_idx]}:{self._event % _PHASES_PER_OBJECT}"
 
     @property
     def task_object_names(self) -> tuple[str, ...]:

@@ -1,0 +1,123 @@
+{
+  "_comment": [
+    "Same as v1_mix.json, with the state machine's adaptive phases on: approach, move-above-box and lower end",
+    "as soon as the hand is at its target and at rest, instead of after their fixed durations.",
+    "Use it only after a pilot run shows the same state-machine success rate as v1_mix (see the guide);",
+    "it shortens episodes and removes standing-still frames from the demonstrations."
+  ],
+  "profile_version": 1,
+  "name": "v1_mix_adaptive",
+  "task": "HCIS-ToyBlocksCollection-SingleArm-v0",
+  "description": "v1_mix with adaptive state-machine phases (fewer standing-still frames).",
+  "objects": {
+    "min_center_distance": 0.08,
+    "max_retries": 300,
+    "center_offsets": {
+      "green_block": [
+        -0.006,
+        0.016
+      ],
+      "blue_block": [
+        -0.036,
+        0.0
+      ],
+      "red_block": [
+        0.011,
+        0.0
+      ]
+    },
+    "scenarios": [
+      {
+        "name": "eval_dense",
+        "weight": 0.5,
+        "regions": {
+          "green_block": {
+            "x": [
+              3.39,
+              3.51
+            ],
+            "y": [
+              0.76,
+              0.88
+            ]
+          },
+          "blue_block": {
+            "x": [
+              3.27,
+              3.39
+            ],
+            "y": [
+              0.76,
+              0.88
+            ]
+          },
+          "red_block": {
+            "x": [
+              3.33,
+              3.45
+            ],
+            "y": [
+              0.66,
+              0.78
+            ]
+          }
+        }
+      },
+      {
+        "name": "broad",
+        "weight": 0.5,
+        "regions": {
+          "green_block": {
+            "x": [
+              3.2,
+              3.55
+            ],
+            "y": [
+              0.66,
+              0.98
+            ]
+          },
+          "blue_block": {
+            "x": [
+              3.25,
+              3.55
+            ],
+            "y": [
+              0.66,
+              1.0
+            ]
+          },
+          "red_block": {
+            "x": [
+              3.2,
+              3.52
+            ],
+            "y": [
+              0.66,
+              1.0
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "light": {
+    "_comment": "The evaluation file uses intensity 2500-8000 and 3000-6500 K; the recording default is only 4500-5500 and 5300-5900 K.",
+    "name": "rect_light",
+    "intensity_range": [
+      2000.0,
+      9000.0
+    ],
+    "color_temperature_range": [
+      2700.0,
+      7000.0
+    ]
+  },
+  "reference_weights": {
+    "name": 0.5,
+    "color": 0.5
+  },
+  "state_machine": {
+    "adaptive_phases": true
+  }
+}

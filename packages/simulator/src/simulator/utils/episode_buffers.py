@@ -38,6 +38,10 @@ class EpisodeBuffers:
         return self.dataset._get_image_file_path(episode_index, key, frame_index=0).parent
 
     def _remove_images(self, episode_index: int) -> None:
+        # With a background image writer (generate.py --image_writer_threads), frames of this episode may
+        # still be queued; let them land first, or they would reappear in the directory after the removal.
+        if getattr(self.dataset, "image_writer", None) is not None:
+            self.dataset._wait_image_writer()
         for key in self._camera_keys():
             shutil.rmtree(self._image_dir(episode_index, key), ignore_errors=True)
 

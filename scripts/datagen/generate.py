@@ -50,6 +50,25 @@ parser.add_argument("--quality", action="store_true", help="Whether to enable qu
 parser.add_argument("--use_lerobot_recorder", action="store_true", help="Whether to use lerobot recorder.")
 parser.add_argument("--lerobot_dataset_repo_id", type=str, default=None, help="Lerobot Dataset repository ID.")
 parser.add_argument("--lerobot_dataset_fps", type=int, default=60, help="Lerobot Dataset frames per second (one frame per env.step at 60 Hz).")
+parser.add_argument(
+    "--collection_profile",
+    type=str,
+    default=None,
+    help="Collection profile (JSON) applied to the task configuration: object start regions, light ranges, "
+    "task wording, state machine options (simulator/datagen/collection_profile.py). Default: the task configuration as is.",
+)
+parser.add_argument(
+    "--attempt_log",
+    type=str,
+    default=None,
+    help="Append one JSON line per attempt (per env) with its start conditions and result, successful or not.",
+)
+parser.add_argument(
+    "--image_writer_threads",
+    type=int,
+    default=0,
+    help="Threads that write camera frames to disk in the background while recording (0: in the main loop).",
+)
 
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -193,6 +212,79 @@ def _any_object_fell(env, object_names, z_threshold: float) -> bool:
     return False
 
 
+class AttemptLog:
+    """``--attempt_log``: one JSON line per attempt (per env), successful or not.
+
+    The dataset keeps successful episodes only; this log also keeps the failed attempts, so the
+    success rate of the state machine per start condition can be analysed
+    (``scripts/toy_blocks/dataset_report.py --attempt-log``). The first line is a session header.
+    """
+
+    def __init__(self, path: str, header: dict) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self._file = open(path, "a", encoding="utf-8")
+        self._write({"type": "session", **header})
+        self._round: list[dict] = []
+        self._round_start = time.time()
+
+    def _write(self, record: dict) -> None:
+        import json
+
+        self._file.write(json.dumps(record) + "\n")
+        self._file.flush()
+
+    def start_round(self, env) -> None:
+        """Read every env's start conditions, after the reset of a new round and before its first step."""
+        from simulator.utils.scene_factors import light_values
+
+        self._round_start = time.time()
+        origins = env.scene.env_origins
+        tracked = list(getattr(env.cfg, "tracked_object_names", []))
+        positions = {
+            name: (env.scene[name].data.root_pos_w - origins).cpu().tolist() for name in tracked
+        }
+        lights = {
+            name: light_values(env.scene, name, list(range(env.num_envs)))
+            for name in getattr(env.cfg, "recorded_light_names", [])
+        }
+        forms = getattr(env, "object_reference_forms", None)
+        scenarios = getattr(env, "collection_scenarios", None)
+        self._round = []
+        for env_id in range(env.num_envs):
+            self._round.append(
+                {
+                    "env_id": env_id,
+                    "object_position": {name: [round(v, 5) for v in values[env_id]] for name, values in positions.items()},
+                    "lighting": {name: [round(v, 3) for v in values[env_id]] for name, values in lights.items()},
+                    "reference_form": forms[env_id] if forms else None,
+                    "task": env.cfg.task_text(env, env_id) if hasattr(env.cfg, "task_text") else env.cfg.task_description,
+                    "scenario": scenarios[env_id] if scenarios else None,
+                }
+            )
+
+    def end_round(self, first_attempt: int, successes: list[bool], steps: int, reason: str | None, progress: str | None) -> None:
+        seconds = round(time.time() - self._round_start, 2)
+        for env_id, success in enumerate(successes):
+            record = {"type": "attempt", "attempt": first_attempt + env_id, **(self._round[env_id] if env_id < len(self._round) else {"env_id": env_id})}
+            record.update({"success": bool(success), "steps": steps, "seconds": seconds, "abort_reason": reason, "stopped_at": progress})
+            self._write(record)
+
+    def close(self, summary: dict) -> None:
+        self._write({"type": "end", **summary})
+        self._file.close()
+
+
+def _git_commit() -> str | None:
+    import subprocess
+
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True, cwd=os.path.dirname(os.path.abspath(__file__))
+        ).stdout.strip()
+    except Exception:
+        return None
+
+
 def _on_episode_done(
     env,
     sm,
@@ -283,6 +375,19 @@ def main():
     env_cfg.use_teleop_device(device)
     env_cfg.seed = args_cli.seed if args_cli.seed is not None else int(time.time())
 
+    profile_summary = None
+    if args_cli.collection_profile:
+        from simulator.datagen.collection_profile import apply_profile, load_profile
+
+        profile_summary = apply_profile(env_cfg, load_profile(args_cli.collection_profile), task_id=task_name)
+        print(f"[INFO] Collection profile '{profile_summary['profile']}' applied from {args_cli.collection_profile}")
+        for name, scenario in profile_summary["scenarios"].items():
+            print(f"[INFO]   scenario {name}: weight {scenario['weight']}, regions {scenario['regions']}")
+        for key in ("light", "reference_weights", "state_machine"):
+            if key in profile_summary:
+                print(f"[INFO]   {key}: {profile_summary[key]}")
+    print(f"[INFO] Seed: {env_cfg.seed}")
+
     if args_cli.num_demos <= 0:
         raise ValueError("--num_demos must be greater than 0.")
     episodes = list(range(args_cli.num_demos))
@@ -294,6 +399,12 @@ def main():
 
     if args_cli.record:
         _replace_recorder_manager(env, env_cfg, args_cli)
+        if args_cli.use_lerobot_recorder and args_cli.image_writer_threads > 0:
+            # PNG frames are written by background threads; save_episode() and the episode buffers
+            # wait for them before encoding or deleting a directory.
+            env.recorder_manager._dataset_file_handler._lerobot_dataset.start_image_writer(
+                num_processes=0, num_threads=args_cli.image_writer_threads
+            )
 
     rate_limiter = RateLimiter(args_cli.step_hz)
 
@@ -321,6 +432,27 @@ def main():
         simulation_app.close()
         return
     next_episode_idx += 1
+
+    attempt_log = None
+    if args_cli.attempt_log:
+        attempt_log = AttemptLog(
+            args_cli.attempt_log,
+            {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "task": task_name,
+                "seed": env_cfg.seed,
+                "num_envs": env.num_envs,
+                "num_demos": args_cli.num_demos,
+                "record": bool(args_cli.record),
+                "dataset": args_cli.lerobot_dataset_repo_id if args_cli.record else None,
+                "resume": bool(args_cli.resume),
+                "dataset_episodes_before": resume_recorded_demo_count,
+                "collection_profile": profile_summary,
+                "git_commit": _git_commit(),
+            },
+        )
+    failure_check = hasattr(sm, "failed_mask")
+    round_steps, abort_reason, stopped_at = 0, None, None
 
     start_record_state = False
     interrupted = False
@@ -354,6 +486,8 @@ def main():
                         current_recorded_demo_count,
                         start_record_state,
                     )
+                    if attempt_log is not None:
+                        attempt_log.end_round(cnt, successes, round_steps, abort_reason, stopped_at or "done")
                     for success in successes:
                         if success:
                             print(f"\033[92m[Data Usage]{cnt}/{len(episodes)} success.\033[0m")
@@ -368,11 +502,15 @@ def main():
                         if args_cli.record:
                             print("Start Recording!!!")
                         start_record_state = True
+                        round_steps, abort_reason, stopped_at = 0, None, None
+                        if attempt_log is not None:
+                            attempt_log.start_round(env)
 
                     sm.pre_step(env)
                     actions = sm.get_action(env)
                     env.step(actions)
                     sm.advance()
+                    round_steps += 1
 
                     if fall_check_object_names and _any_object_fell(
                         env, fall_check_object_names, _FALL_THRESHOLD_Z
@@ -381,6 +519,12 @@ def main():
                             "[INFO] Task object fell off the table; aborting this "
                             "episode and skipping to next."
                         )
+                        abort_reason, stopped_at = "object_fell", getattr(sm, "progress", None)
+                        sm._episode_done = True
+                    elif failure_check and not sm.is_episode_done and bool(sm.failed_mask(env).all().item()):
+                        # Every env has already failed (a block left the box or the table): skip the rest.
+                        print("[INFO] Every env has failed already; ending this round early.")
+                        abort_reason, stopped_at = "failed_early", getattr(sm, "progress", None)
                         sm._episode_done = True
 
                 if rate_limiter:
@@ -398,6 +542,24 @@ def main():
         signal.signal(signal.SIGINT, original_sigint_handler)
         if args_cli.record and hasattr(env.recorder_manager, "finalize"):
             env.recorder_manager.finalize()
+            handler = getattr(env.recorder_manager, "_dataset_file_handler", None)
+            dataset = getattr(handler, "_lerobot_dataset", None)
+            if dataset is not None and getattr(dataset, "image_writer", None) is not None:
+                dataset.stop_image_writer()
+        if attempt_log is not None:
+            recorded = None
+            if args_cli.record and hasattr(env.recorder_manager, "exported_successful_episode_count"):
+                recorded = int(env.recorder_manager.exported_successful_episode_count)
+            attempt_log.close(
+                {
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "attempts": cnt - 1,
+                    "successes": len(success_ID),
+                    "recorded_this_session": recorded,
+                    "interrupted": interrupted,
+                    "unseparated_layouts": getattr(env, "collection_unseparated_layouts", None),
+                }
+            )
         env.close()
         simulation_app.close()
 

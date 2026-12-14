@@ -1,0 +1,102 @@
+# Object Poses axis (VB-POSE), Toy Blocks Collection: the BROAD workspace.
+#
+# Area per block = the broad scenario of collection_profiles/toy_blocks/v1_mix.json: the reachable
+# table area in front of the box, because the private test places the blocks elsewhere than the
+# public evaluation file. 5 x 5 grid (6-7 cm cells), >= 2 episodes in every cell, for every block.
+#
+#   bash scripts/toy_blocks/verify.sh <dataset_name>
+#
+# Units and frame: metres, env-local frame (object_position.<name> dataset columns).
+
+@prefix cp:   <http://taica.course/cp/ontology#> .
+@prefix spec: <http://taica.course/cp/spec/mine#> .
+
+# The Object Poses axis. Each block below adds one object position requirement to it.
+spec:object_pose_axis a cp:ObjectPoseAxis .
+
+# --- BEGIN OBJECT ---
+spec:object_pose_axis cp:hasRequirement spec:green_block_requirement .
+
+spec:green_block_requirement a cp:ObjectPositionRequirement ;
+    cp:hasTaskObject spec:green_block ;
+    cp:hasAreaConfiguration spec:green_block_area ;
+
+    # Minimum number of episodes whose initial position of this object falls
+    # inside each cell. Whole number, e.g. 2.
+    cp:minEpisodesPerCell 2 .
+
+spec:green_block a cp:TaskObject ;
+    # Must match the dataset column name object_position.green_block.
+    cp:name "green_block" .
+
+spec:green_block_area a cp:AreaConfiguration ;
+    cp:hasCoverageGrid spec:green_block_grid ;
+
+    # Rectangle your data should cover: where this object may start.
+    # Numbers, e.g. 8.80 (not quoted).
+    cp:areaXMin 3.20 ; cp:areaXMax 3.55 ;
+    cp:areaYMin 0.66 ; cp:areaYMax 0.98 .
+
+spec:green_block_grid a cp:CoverageGrid ;
+    # Number of cells along x (width) and along y (height).
+    # Cell width = (areaXMax - areaXMin) / numCellW. Whole numbers, e.g. 3.
+    cp:numCellW 5 ; cp:numCellH 5 .
+# --- END OBJECT ---
+
+# --- BEGIN OBJECT ---
+spec:object_pose_axis cp:hasRequirement spec:blue_block_requirement .
+
+spec:blue_block_requirement a cp:ObjectPositionRequirement ;
+    cp:hasTaskObject spec:blue_block ;
+    cp:hasAreaConfiguration spec:blue_block_area ;
+
+    # Minimum number of episodes whose initial position of this object falls
+    # inside each cell. Whole number, e.g. 2.
+    cp:minEpisodesPerCell 2 .
+
+spec:blue_block a cp:TaskObject ;
+    # Must match the dataset column name object_position.blue_block.
+    cp:name "blue_block" .
+
+spec:blue_block_area a cp:AreaConfiguration ;
+    cp:hasCoverageGrid spec:blue_block_grid ;
+
+    # Rectangle your data should cover: where this object may start.
+    # Numbers, e.g. 8.80 (not quoted).
+    cp:areaXMin 3.25 ; cp:areaXMax 3.55 ;
+    cp:areaYMin 0.66 ; cp:areaYMax 1.00 .
+
+spec:blue_block_grid a cp:CoverageGrid ;
+    # Number of cells along x (width) and along y (height).
+    # Cell width = (areaXMax - areaXMin) / numCellW. Whole numbers, e.g. 3.
+    cp:numCellW 5 ; cp:numCellH 5 .
+# --- END OBJECT ---
+
+# --- BEGIN OBJECT ---
+spec:object_pose_axis cp:hasRequirement spec:red_block_requirement .
+
+spec:red_block_requirement a cp:ObjectPositionRequirement ;
+    cp:hasTaskObject spec:red_block ;
+    cp:hasAreaConfiguration spec:red_block_area ;
+
+    # Minimum number of episodes whose initial position of this object falls
+    # inside each cell. Whole number, e.g. 2.
+    cp:minEpisodesPerCell 2 .
+
+spec:red_block a cp:TaskObject ;
+    # Must match the dataset column name object_position.red_block.
+    cp:name "red_block" .
+
+spec:red_block_area a cp:AreaConfiguration ;
+    cp:hasCoverageGrid spec:red_block_grid ;
+
+    # Rectangle your data should cover: where this object may start.
+    # Numbers, e.g. 8.80 (not quoted).
+    cp:areaXMin 3.20 ; cp:areaXMax 3.52 ;
+    cp:areaYMin 0.66 ; cp:areaYMax 1.00 .
+
+spec:red_block_grid a cp:CoverageGrid ;
+    # Number of cells along x (width) and along y (height).
+    # Cell width = (areaXMax - areaXMin) / numCellW. Whole numbers, e.g. 3.
+    cp:numCellW 5 ; cp:numCellH 5 .
+# --- END OBJECT ---
