@@ -4,6 +4,8 @@
     python scripts/toy_blocks/upload_dataset.py toyblocks-v1 --private
     python scripts/toy_blocks/upload_dataset.py toyblocks-v1 --dry-run       # checks only
 
+Run scripts/toy_blocks/check_trainable.py first: it checks that lerobot-train can use the dataset.
+
 Before uploading it checks that the dataset is complete: no generate.py is still writing, every
 parquet file has its footer, and the episode counts of info.json, meta/episodes and data agree. A
 dataset killed while recording fails these checks: record it again under a new name.
@@ -95,7 +97,18 @@ def check_dataset(root: Path) -> tuple[dict, list[str]]:
 def collection_summary(root: Path) -> dict:
     """Profiles, seeds and state-machine success from collection_logs/ (written by collect.sh)."""
     logs = sorted((root / "collection_logs").glob("*.jsonl"))
-    result: dict = {"profiles": sorted(p.stem.removeprefix("profile_") for p in (root / "collection_logs").glob("profile_*.json"))}
+    profile_files = sorted((root / "collection_logs").glob("profile_*.json"))
+    result: dict = {"profiles": [p.stem.removeprefix("profile_") for p in profile_files]}
+    pushes = {}
+    for path in profile_files:
+        try:
+            options = json.loads(path.read_text(encoding="utf-8")).get("state_machine") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if float(options.get("perturbation_cm") or 0) > 0:
+            pushes[path.stem.removeprefix("profile_")] = float(options["perturbation_cm"])
+    if pushes:
+        result["pushes"] = pushes
     if logs:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import attempt_stats
@@ -144,6 +157,11 @@ def dataset_card(repo_id: str, info: dict, collection: dict) -> str:
         lines.append(f"- Collection profiles: {', '.join(collection['profiles'])} (files in `collection_logs/`). Block start positions mix the")
         lines.append("  public evaluation layout (+-6 cm) with the whole reachable table area; light intensity 2000-9000, 2700-7000 K;")
         lines.append("  the task text names the blocks by name or by color, 50/50.")
+    if collection.get("pushes"):
+        sizes = ", ".join(f"{name} up to {cm:g} cm" for name, cm in collection["pushes"].items())
+        lines.append(f"- Recovery demonstrations ({sizes}): in some travel phases the hand was pushed off its path for 0.5-1 s.")
+        lines.append("  The `action` column holds the state machine's action toward the true target (the correction), not the")
+        lines.append("  pushed action that was executed, so the data shows how to return to the path.")
     attempts = collection.get("attempts")
     if attempts:
         lines.append(f"- Sessions: {attempts['sessions']} (seeds {attempts['seeds']}); state-machine success {attempts['successes']}/{attempts['attempts']} attempts.")
@@ -236,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
     print("Teammates:")
     print(f"  lerobot-train --dataset.repo_id={repo_id} ...                 # downloads it")
     print(f"  hf download {repo_id} --repo-type dataset --revision {commit.oid} --local-dir datasets/{repo_id}")
-    print(f"Visualize: https://huggingface.co/spaces/lerobot/visualize_dataset?path=%2F{repo_id}%2Fepisode_0")
+    print(f"Visualize: https://huggingface.co/spaces/lerobot/visualize_dataset?dataset={repo_id}&episode=0")
     return 0
 
 

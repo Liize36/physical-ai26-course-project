@@ -417,6 +417,16 @@ def main():
     env.reset()
     sm.reset()
 
+    # Pushes (recovery demonstrations, a collection-profile option): the state machine executes a pushed action
+    # and offers the unpushed one as ``label_action``; only the LeRobot recorder can store that label.
+    record_labels = bool(getattr(sm, "perturbs_actions", False)) and bool(args_cli.record)
+    if record_labels and not hasattr(env.recorder_manager, "set_action_labels"):
+        raise ValueError(
+            "The collection profile turns on pushes (state_machine.perturbation_cm): recording them needs "
+            "--use_lerobot_recorder, which stores the state machine's unpushed action. Without it the pushed "
+            "actions would be recorded as the demonstration."
+        )
+
     fall_check_object_names = tuple(getattr(sm, "task_object_names", ()))
 
     resume_recorded_demo_count = 0
@@ -508,6 +518,8 @@ def main():
 
                     sm.pre_step(env)
                     actions = sm.get_action(env)
+                    if record_labels:
+                        env.recorder_manager.set_action_labels(sm.label_action)
                     env.step(actions)
                     sm.advance()
                     round_steps += 1

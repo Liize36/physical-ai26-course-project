@@ -133,13 +133,34 @@ def test_parse_profile_reports_every_problem() -> None:
     data["colour"] = 1
     data["objects"]["scenarios"][0]["regions"]["green_block"]["x"] = [3.5, 3.4]
     del data["objects"]["scenarios"][1]["regions"]["red_block"]
-    data["state_machine"] = {"adaptive_phases": "yes", "speed": 2}
+    data["state_machine"] = {"adaptive_phases": "yes", "speed": 2, "perturbation_cm": 9, "perturbation_prob": True}
     data["reference_weights"] = {"name": -1}
     with pytest.raises(cp.ProfileError) as exc:
         cp.parse_profile(data, "test")
     text = "\n".join(exc.value.errors)
-    for needle in ("colour", "min < max", "same objects", "adaptive_phases must be bool", "unknown state_machine option 'speed'", "reference_weights"):
+    for needle in (
+        "colour",
+        "min < max",
+        "same objects",
+        "adaptive_phases must be bool",
+        "unknown state_machine option 'speed'",
+        "perturbation_cm must be in",
+        "perturbation_prob must be a number",
+        "reference_weights",
+    ):
         assert needle in text, (needle, text)
+
+
+def test_push_options() -> None:
+    profile = cp.load_profile(PROFILE_DIR / "v1_mix_perturb.json")
+    assert profile.state_machine == {"adaptive_phases": True, "perturbation_cm": 1.5, "perturbation_prob": 0.5}
+    data = json.loads((PROFILE_DIR / "v1_mix.json").read_text(encoding="utf-8"))
+    data["state_machine"] = {"perturbation_cm": 1}  # an integer is accepted and stored as a float
+    assert cp.parse_profile(data).state_machine == {"perturbation_cm": 1.0}
+    assert isinstance(cp.parse_profile(data).state_machine["perturbation_cm"], float)
+    data["state_machine"] = {"perturbation_prob": 0.5}
+    with pytest.raises(cp.ProfileError, match="no effect without"):
+        cp.parse_profile(data)
 
 
 def test_comment_keys_are_allowed() -> None:

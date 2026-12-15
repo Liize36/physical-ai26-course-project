@@ -147,6 +147,16 @@ def _make_recorder_manager_class():
             # leisaac's handler raises NotImplementedError here; the collection scripts read it on resume.
             self._dataset_file_handler.get_num_episodes = lambda: dataset.meta.total_episodes
             self._buffers = EpisodeBuffers(dataset)
+            self._action_labels = None
+
+        def set_action_labels(self, labels) -> None:
+            """Record ``labels`` ((num_envs, action_dim) tensor) as the next step's ``action`` instead of the executed one.
+
+            Set before every ``env.step``; None records the executed action. The state machine's pushes
+            (recovery demonstrations) execute a pushed action but label the frame with the action toward
+            the true target.
+            """
+            self._action_labels = labels
 
         def record_post_step(self) -> None:
             """Add one frame per env to that env's episode buffer (after the first ``_skip_frames`` steps)."""
@@ -157,6 +167,8 @@ def _make_recorder_manager_class():
                 if self._env_steps_record[env_id] <= self._skip_frames:
                     continue
                 frame = env.cfg.build_lerobot_frame(self._episodes[env_id], self._dataset_cfg)
+                if self._action_labels is not None:
+                    frame["action"] = self._action_labels[env_id].detach().cpu().numpy().astype(frame["action"].dtype)
                 # Values read from the scene and the episode's own task text, so the frame builder needs no env.
                 frame.update(scene_frame(env, self._light_names, self._color_names, env_id))
                 if hasattr(env.cfg, "task_text"):

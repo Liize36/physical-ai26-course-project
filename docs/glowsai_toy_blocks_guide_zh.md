@@ -16,9 +16,9 @@
 | 1 | 本機把程式 push 到你的 fork | 5 分鐘 |
 | 2–4 | 開 GlowsAI 實例、連線、第一次安裝 | 約 1 小時（`make install-sim` 要下載約 20 GB） |
 | 5 | 冒煙測試（不錄資料，確認能跑） | 15 分鐘 |
-| 6 | Pilot：比較三種設定的成功率與速度，決定正式用哪個 | 30–60 分鐘 |
+| 6 | Pilot：比較四種設定的成功率與速度，決定正式用哪個 | 45–90 分鐘 |
 | 7 | 正式錄第一輪（目標約 300 個成功 episode） | 幾小時（看 pilot 量到的速度） |
-| 8 | 檢查覆蓋率、補洞 | 30 分鐘＋補錄時間 |
+| 8 | 檢查覆蓋率、補洞、確認能 train | 30 分鐘＋補錄時間 |
 | 9 | 上傳 Hugging Face，通知組員 | 15 分鐘 |
 | 10 | 拿組員的 rollout 結果，做下一版 | 之後 |
 
@@ -29,9 +29,10 @@
 | `scripts/toy_blocks/collect.sh` | 錄資料（或 `--pilot` 只跑不錄），自動接續、記錄每次嘗試 | 自動進模擬器環境 |
 | `scripts/toy_blocks/verify.sh` | 用 `my_specs/toy_blocks/` 的規格檢查資料覆蓋率 | 一般環境 |
 | `scripts/toy_blocks/dataset_report.py` | 報告＋圖＋自動產生「補洞用 profile」 | 一般環境 |
+| `scripts/toy_blocks/check_trainable.py` | 用 `lerobot-train` 的讀法載入資料並跑一小段訓練，確認組員能 train | 一般環境 |
 | `scripts/toy_blocks/upload_dataset.py` | 檢查完整性後上傳 HF、打 `v3.0` tag、寫 dataset card | 一般環境 |
 | `scripts/toy_blocks/attempt_stats.py` | 統計成功率（collect.sh 結束時會自動呼叫） | 都可以 |
-| `collection_profiles/toy_blocks/*.json` | 收集設定：積木起始位置、燈光、指令用語 | — |
+| `collection_profiles/toy_blocks/*.json` | 收集設定：積木起始位置、燈光、指令用語、手臂停頓、擾動示範 | — |
 | `my_specs/toy_blocks/*.ttl` | 驗證規格（已填好） | — |
 
 > 兩個 Python 環境：**模擬器環境** `.venv-sim`（錄資料，`collect.sh` 會自己啟用），**一般環境** `.venv`（`hf`、驗證、報告、上傳；用 `source .venv/bin/activate` 啟用）。
@@ -178,12 +179,13 @@ log 在 `outputs/collection/pilot_v1_mix/`（`run_*.log` 是完整輸出，`atte
 
 ## 7. Pilot：決定正式用哪個設定
 
-三種設定各跑一小段（都不錄資料），**每次換不同 seed**：
+四種設定各跑一小段（都不錄資料），**每次換不同 seed**：
 
 ```bash
 bash scripts/toy_blocks/collect.sh --pilot --profile none            --attempts 20 --seed 11   # 課程原始設定（基準）
 bash scripts/toy_blocks/collect.sh --pilot --profile v1_mix          --attempts 40 --seed 12
 bash scripts/toy_blocks/collect.sh --pilot --profile v1_mix_adaptive --attempts 40 --seed 13
+bash scripts/toy_blocks/collect.sh --pilot --profile v1_mix_perturb  --attempts 40 --seed 14
 ```
 
 各自結束時會印成功率。也可以之後一起比：
@@ -191,7 +193,14 @@ bash scripts/toy_blocks/collect.sh --pilot --profile v1_mix_adaptive --attempts 
 ```bash
 python3 scripts/toy_blocks/attempt_stats.py outputs/collection/pilot_v1_mix/attempts_*.jsonl
 python3 scripts/toy_blocks/attempt_stats.py outputs/collection/pilot_v1_mix_adaptive/attempts_*.jsonl
+python3 scripts/toy_blocks/attempt_stats.py outputs/collection/pilot_v1_mix_perturb/attempts_*.jsonl
 ```
+
+三個 profile 的差別：
+
+- `v1_mix`：積木位置、燈光、用語的分佈。
+- `v1_mix_adaptive`：再加上**去掉手臂停著不動的畫面**。手到位就進下一步，包括第 2、3 個積木上方的停頓；這段停頓最長，會讓 policy 學到「停在積木上方不下去」。
+- `v1_mix_perturb`：再加上**擾動示範**。手臂移動時偶爾被推偏 0.75–1.5 cm、持續 0.5–1 秒，資料裡記的是「拉回正確位置」的動作。這樣 policy 會看到「偏掉了該怎麼修正」，是專門對付「差一點點就抓不到」的方法。原理見設計文件 §3.5。
 
 **怎麼決定**
 
@@ -199,6 +208,7 @@ python3 scripts/toy_blocks/attempt_stats.py outputs/collection/pilot_v1_mix_adap
 |---|---|
 | `v1_mix` 的 `broad` 成功率 | ≥ 70%：照計畫。明顯低（< 50%）：看 `dataset_report.py` 的 attempts.png 哪裡失敗，把 `v1_mix.json` 的 broad 範圍縮小一點 |
 | `v1_mix_adaptive` vs `v1_mix` | 成功率差不到 5 個百分點 → 用 **adaptive**（episode 較短、少「手臂停著不動」的畫面，對訓練較好、也錄得較快） |
+| `v1_mix_perturb` vs `v1_mix_adaptive` | 成功率差不到 10 個百分點 → 正式收集用 **perturb**（被推偏而失敗的嘗試不會錄進去，代價只是多花一點錄製時間）。差更多 → 用 adaptive，然後把 `v1_mix_perturb.json` 的 `perturbation_cm` 改成 1.0 再 pilot 一次 |
 | `successful episodes per hour` | 用來估第 8 節要錄多久 |
 | `--num-envs` | 預設 4。想試 8：`--num-envs 8` 再跑一次 pilot，比 *successful episodes per hour* |
 
@@ -217,7 +227,7 @@ bash scripts/toy_blocks/collect.sh --name toyblocks-v1 --profile v1_mix_adaptive
 bash scripts/toy_blocks/collect.sh --name toyblocks-v1 --profile v1_mix_adaptive --attempts 120 --seed 103
 ```
 
-（pilot 決定不用 adaptive 的話就把 `v1_mix_adaptive` 換成 `v1_mix`。）
+（依第 7 節 pilot 的結論換 profile：用擾動示範就換成 `v1_mix_perturb`，不用 adaptive 就換成 `v1_mix`。**同一個資料集從頭到尾用同一個 profile**，不然組員分不出哪些 episode 是哪種。）
 
 - 同一個 `--name` 第二次跑會**自動接續**同一個資料集；`--attempts` 是「這次新增的嘗試數」。
 - **seed 每段都要不同**，否則會錄到一模一樣的積木位置。
@@ -227,6 +237,7 @@ bash scripts/toy_blocks/collect.sh --name toyblocks-v1 --profile v1_mix_adaptive
 
 ```bash
 source .venv/bin/activate
+python scripts/toy_blocks/check_trainable.py toyblocks-v1 --train-steps 50     # 先確認能 train（8.4）
 python scripts/toy_blocks/upload_dataset.py toyblocks-v1 --repo-id $HF_USER/toyblocks-smoke
 ```
 
@@ -257,13 +268,46 @@ bash scripts/toy_blocks/collect.sh --name toyblocks-v1 \
 
 跑完再做一次 8.2，直到規格都達成（或差一兩格可以接受）。
 
+### 8.4 交給組員前：確認「能 train」
+
+這一步是有明確對錯的檢查，**每次上傳前都要過**：
+
+```bash
+source .venv/bin/activate
+python scripts/toy_blocks/check_trainable.py toyblocks-v1 --train-steps 50
+```
+
+它用 `lerobot-train` 讀資料的同一套方式（`LeRobotDataset`）載入資料集，檢查以下幾點：
+
+- policy 看到的輸入**剛好**是 `observation.state`（9 維）和 front、wrist 兩個 480×640 相機，也就是 `scripts/rollout.py` 評估時餵給 policy 的東西。驗證用的欄位不會混進 policy 輸入。
+- action、state、影像都有正規化統計。
+- 抽第一個、中間、最後一個 episode 的畫面來解碼：形狀對、沒有 NaN、畫面不是全黑、指令文字不是空的。
+- 沒有被截斷的 episode。
+
+最後真的跑 50 步 `lerobot-train`。全部 `OK` 就代表組員的訓練指令能吃這份資料。訓練預設用 ACT（比較快），想用組員實際要用的 policy 就加 `--policy diffusion` 之類的參數。
+
+另外照課程要求**用眼睛看幾個 episode**：上傳後打開 upload 印出來的 Visualize 網址，或在有桌面的環境跑 `lerobot-dataset-viz --repo-id $HF_USER/toyblocks-v1 --root datasets/$HF_USER/toyblocks-v1 --episode-index 0`。要確認三點：兩個相機的畫面正常、手臂動作連貫、最後三個積木都在盒子裡。
+
+### 8.5 資料「夠不夠」怎麼判斷？
+
+要分三層來看，只有第一層能在錄完當下就給出確定答案：
+
+| 層次 | 問題 | 怎麼看 | 性質 |
+|---|---|---|---|
+| 1. 能不能 train | 格式對不對、讀不讀得到 | 8.4 的 `check_trainable.py` 和視覺化檢查 | 有明確對錯，必須全過 |
+| 2. 涵蓋夠不夠 | 評估會出現的情況（積木位置、燈光、用語），資料裡有沒有足夠的例子 | `verify.sh`（spec）和 `dataset_report.py` | 必要條件，不是充分條件 |
+| 3. 數量夠不夠 | 再多錄資料，policy 會不會更好 | 只能靠訓練和 rollout 來回答：看第 10 節的學習曲線 | 要和組員一起做 |
+
+spec 全部達成只代表「評估會考的情況，資料裡都有例子」，**不保證** policy 一定學得會（課程文件 object_pose.md §7 也是這樣寫）。真正的答案來自組員的訓練和 rollout 結果，所以第 10 節的回饋流程才是課程的重點。
+
 ---
 
 ## 9. 上傳 Hugging Face
 
 ```bash
 source .venv/bin/activate
-python scripts/toy_blocks/upload_dataset.py toyblocks-v1 --dry-run   # 先只檢查
+python scripts/toy_blocks/check_trainable.py toyblocks-v1 --train-steps 50   # 8.4，必須全部 OK
+python scripts/toy_blocks/upload_dataset.py toyblocks-v1 --dry-run          # 先只檢查
 python scripts/toy_blocks/upload_dataset.py toyblocks-v1
 ```
 
@@ -295,6 +339,30 @@ python scripts/store.py compare --store stores/toyblocks-v1 \
 
 它會告訴你：policy 失敗的那些情況（積木位置、燈光、用語）在你的資料裡是不是本來就少。
 做法：把失敗集中的區域寫進一個新的 profile（可以複製 `fill_profile.json` 的格式，或請 Claude 依 compare 的結果幫你寫），錄成 `toyblocks-v2`（`--name toyblocks-v2`，可以先用 `cp -r` 複製 v1 資料夾再接續錄，或整個重錄），再上傳給組員比較 v1 vs v2。這就是報告裡「learning from evaluation feedback」的那一段。
+
+**學習曲線（判斷「數量夠不夠」）**：請負責訓練的組員用同一個 policy、同樣的步數，分別只用前 1/3、2/3 和全部的 episode 訓練。LeRobot 支援 `--dataset.episodes='[0,1,2,...]'`，可以只用部分 episode。三個模型交給負責 rollout 的組員，跑同一個評估。
+
+- 從 2/3 到全部，成功率還在明顯上升：資料還不夠，再多錄有用，優先錄 compare 指出的弱區。
+- 已經持平：瓶頸不在資料量，而在 policy、超參數或資料品質（例如手臂停住不動的畫面太多），這時多錄的幫助有限。
+
+**rollout 連一個積木都抓不起來怎麼辦？**
+
+先知道兩件事：
+
+- **收資料沒辦法「保證」policy 學會。** 能不能學會還跟 policy 種類、訓練步數等設定有關。收資料能做的，是把「資料造成學不會」的原因先排除掉，也就是第 7 節的 adaptive 和擾動示範。
+- **評估要三個積木都進盒子才算成功。** 放進兩個和一個都沒放，成功率一樣是 0。所以請負責 rollout 的組員看影片，記下每個 episode 最後**盒子裡有幾個積木**，才知道 policy 卡在哪一步。
+
+然後看影片裡的症狀對照：
+
+| 影片裡看到的症狀 | 資料面可能的原因 | 收集時可以怎麼改 |
+|---|---|---|
+| 手臂停在積木上方不下去，或一直猶豫 | 資料裡有「手臂停著不動」的畫面：同一個畫面有時接「等」、有時接「走」 | 用 `v1_mix_adaptive` 或 `v1_mix_perturb`；看 `idle.png` 的停頓比例 |
+| 夾子在積木旁邊 1–2 cm 處合起來，然後空手繼續 | 示範永遠走完美路線，policy 偏一點就不知道怎麼修正 | 用 `v1_mix_perturb`（擾動示範）；評估範圍附近多錄一些 |
+| 只在某些位置或某些燈光下失敗 | 那一區的資料太少 | 本節開頭的 `store.py compare`，針對弱區寫新 profile 補錄 |
+| 去抓錯的積木 | 抓取順序不一致（這份資料不會發生：不論指令怎麼寫，state machine 一律綠→藍→紅） | 不需要改 |
+| 完全亂動，連資料最密集的位置也一樣 | 多半不是資料問題：訓練設定、或資料與 rollout 對不上 | 先跑 `check_trainable.py`，再和負責訓練的組員看設定 |
+
+這張表也可以直接放進報告的 Data Quality Analysis：「看到什麼症狀 → 改了什麼資料 → 前後成功率」，正好是課程要的 before-and-after 證據。
 
 ---
 

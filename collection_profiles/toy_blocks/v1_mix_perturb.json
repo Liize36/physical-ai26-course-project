@@ -1,0 +1,126 @@
+{
+  "_comment": [
+    "Same as v1_mix_adaptive.json, plus pushes that make recovery demonstrations: in half of the travel phases",
+    "(hover, approach, move above box, lower) the hand is pushed up to 1.5 cm off its path for 0.5-1 s, while the",
+    "dataset records the state machine's action toward the true target. The policy then sees how to come back",
+    "when it drifts, which plain scripted demonstrations never show. Needs the LeRobot recorder (collect.sh uses it).",
+    "Use it only after a pilot shows a success rate close to v1_mix_adaptive (see the guide, section 7)."
+  ],
+  "profile_version": 1,
+  "name": "v1_mix_perturb",
+  "task": "HCIS-ToyBlocksCollection-SingleArm-v0",
+  "description": "v1_mix_adaptive plus pushes with recorded corrections (recovery demonstrations).",
+  "objects": {
+    "min_center_distance": 0.08,
+    "max_retries": 300,
+    "center_offsets": {
+      "green_block": [
+        -0.006,
+        0.016
+      ],
+      "blue_block": [
+        -0.036,
+        0.0
+      ],
+      "red_block": [
+        0.011,
+        0.0
+      ]
+    },
+    "scenarios": [
+      {
+        "name": "eval_dense",
+        "weight": 0.5,
+        "regions": {
+          "green_block": {
+            "x": [
+              3.39,
+              3.51
+            ],
+            "y": [
+              0.76,
+              0.88
+            ]
+          },
+          "blue_block": {
+            "x": [
+              3.27,
+              3.39
+            ],
+            "y": [
+              0.76,
+              0.88
+            ]
+          },
+          "red_block": {
+            "x": [
+              3.33,
+              3.45
+            ],
+            "y": [
+              0.66,
+              0.78
+            ]
+          }
+        }
+      },
+      {
+        "name": "broad",
+        "weight": 0.5,
+        "regions": {
+          "green_block": {
+            "x": [
+              3.2,
+              3.55
+            ],
+            "y": [
+              0.66,
+              0.98
+            ]
+          },
+          "blue_block": {
+            "x": [
+              3.25,
+              3.55
+            ],
+            "y": [
+              0.66,
+              1.0
+            ]
+          },
+          "red_block": {
+            "x": [
+              3.2,
+              3.52
+            ],
+            "y": [
+              0.66,
+              1.0
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "light": {
+    "_comment": "The evaluation file uses intensity 2500-8000 and 3000-6500 K; the recording default is only 4500-5500 and 5300-5900 K.",
+    "name": "rect_light",
+    "intensity_range": [
+      2000.0,
+      9000.0
+    ],
+    "color_temperature_range": [
+      2700.0,
+      7000.0
+    ]
+  },
+  "reference_weights": {
+    "name": 0.5,
+    "color": 0.5
+  },
+  "state_machine": {
+    "adaptive_phases": true,
+    "perturbation_cm": 1.5,
+    "perturbation_prob": 0.5
+  }
+}

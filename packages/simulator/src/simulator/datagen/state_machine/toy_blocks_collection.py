@@ -115,12 +115,33 @@ _TABLE_FALL_Z = 0.25
 # phases below end as soon as the hand has reached its target and stopped in every env, instead of
 # running for their fixed duration. A fixed duration keeps the arm standing still for the rest of the
 # phase, and such pauses give the policy identical observations with different next actions ("wait" or
-# "go"). Phase indices: 1 approach, 4 move above box, 5 lower. The fixed durations stay the upper bound.
-_ADAPTIVE_PHASES = (1, 4, 5)
+# "go"). Phase indices: 0 hover (second and third block only: the first block's hover is a timed
+# interpolation from the start pose, so it has no pause), 1 approach, 4 move above box, 5 lower. The hover
+# of the second and third block was the longest pause: the hand arrives above the block within about a
+# second and then stood still for the rest of its 250 steps. The fixed durations stay the upper bound.
+_ADAPTIVE_PHASES = (0, 1, 4, 5)
 _ADAPTIVE_POS_TOL = 0.01  # m, hand to target
+_ADAPTIVE_ROT_TOL = 0.1  # rad, hand orientation to target (the hover also turns the hand to the next block)
 _ADAPTIVE_SPEED_TOL = 0.03  # m/s, hand linear speed
 _ADAPTIVE_HOLD_STEPS = 5  # consecutive steps at the target before the phase ends
 _ADAPTIVE_MIN_STEPS = 15  # never end a phase earlier than this
+
+# Optional pushes (collection profile ``"state_machine": {"perturbation_cm": 1.5, "perturbation_prob": 0.5}``):
+# recovery demonstrations. In a travel phase, with probability ``perturbation_prob``, the hand is pushed off
+# its path: the executed action aims at the target plus an offset that rises and falls as a half sine (peak
+# 0.5-1 x ``perturbation_cm`` sideways in a random direction per env, plus up to 0.5 x upward, never down),
+# while ``label_action`` keeps the action toward the true target. The recorder stores ``label_action``, so
+# the dataset shows the hand off its path together with the action that brings it back (DART, Laskey et al.,
+# CoRL 2017). Pure scripted demonstrations never leave the ideal path, so a policy that drifts a centimetre
+# has no example of how to recover. The push is planned once per phase for all envs together (the envs run
+# in lockstep), starts in the first ``_PUSH_MAX_START`` steps of the phase and ends at least
+# ``_PUSH_END_MARGIN`` steps before the phase's fixed duration, so it never reaches into the grasp or the
+# release. Adaptive phases do not end while a push is under way.
+_PUSH_PHASES = (0, 1, 4, 5)  # hover, approach, move above box, lower
+_PUSH_STEPS = (30, 60)  # duration range of one push, steps (0.5-1 s at 60 Hz)
+_PUSH_MIN_STEPS = 20  # skip the push when the phase leaves less room than this
+_PUSH_MAX_START = 20
+_PUSH_END_MARGIN = 5
 
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
@@ -242,6 +263,13 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._events_dt: list[int] = list(_PHASE_DURATIONS_PER_OBJECT) * len(_OBJECT_NAMES)
         self._adaptive_phases: bool = False
         self._steps_at_target: int = 0
+        self._push_size_m: float = 0.0
+        self._push_prob: float = 0.0
+        self._push_start: int = -1  # step of the current phase where its push starts; -1: no push in this phase
+        self._push_end: int = -1
+        self._push_peak: torch.Tensor | None = None  # (num_envs, 3) offset at the middle of the push, m
+        # The action toward the true target, for the recorder when pushes are on (None when they are off).
+        self.label_action: torch.Tensor | None = None
 
     # ------------------------------------------------------------------
     # StateMachineBase interface
@@ -253,6 +281,13 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._adaptive_phases = bool(options.get("adaptive_phases", False))
         if self._adaptive_phases:
             print("[ToyBlocksCollectionStateMachine] adaptive phases on: travel phases end once the hand is at its target.")
+        self._push_size_m = float(options.get("perturbation_cm", 0.0)) / 100.0
+        self._push_prob = float(options.get("perturbation_prob", 0.5)) if self._push_size_m > 0.0 else 0.0
+        if self.perturbs_actions:
+            print(
+                f"[ToyBlocksCollectionStateMachine] pushes on: up to {self._push_size_m * 100:.1f} cm in "
+                f"{self._push_prob:.0%} of the travel phases; the recorder stores the unpushed action."
+            )
         robot = env.scene["robot"]
         self._ee_body_idx = _find_body_index(robot, _EE_BODY_NAME)
         joint_names = list(robot.data.joint_names)
@@ -321,16 +356,59 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     def pre_step(self, env) -> None:
         pass
 
-    def _update_target_reached(self, env, target_pos_w: torch.Tensor) -> None:
-        """Adaptive phases: count consecutive steps at which the hand is at ``target_pos_w`` and at rest in every env."""
-        if not self._adaptive_phases or (self._event % _PHASES_PER_OBJECT) not in _ADAPTIVE_PHASES:
+    def _update_target_reached(self, env, target_pos_w: torch.Tensor, target_quat_w: torch.Tensor) -> None:
+        """Adaptive phases: count consecutive steps at which the hand is at its target pose and at rest in every env."""
+        phase = self._event % _PHASES_PER_OBJECT
+        adaptive = self._adaptive_phases and phase in _ADAPTIVE_PHASES and not (phase == 0 and self._current_object_idx == 0)
+        if not adaptive or self._push_pending():
             self._steps_at_target = 0
             return
         robot = env.scene["robot"]
         error = torch.linalg.norm(target_pos_w - self._ee_pos_w(robot), dim=-1)
+        rot_error = torch.linalg.norm(
+            axis_angle_from_quat(_shortest_quat(quat_mul(target_quat_w, quat_inv(self._ee_quat_w(robot))))), dim=-1
+        )
         speed = torch.linalg.norm(robot.data.body_lin_vel_w[:, self._ee_body_idx, :], dim=-1)
-        at_target = bool(((error < _ADAPTIVE_POS_TOL) & (speed < _ADAPTIVE_SPEED_TOL)).all().item())
-        self._steps_at_target = self._steps_at_target + 1 if at_target else 0
+        at_target = (error < _ADAPTIVE_POS_TOL) & (rot_error < _ADAPTIVE_ROT_TOL) & (speed < _ADAPTIVE_SPEED_TOL)
+        self._steps_at_target = self._steps_at_target + 1 if bool(at_target.all().item()) else 0
+
+    # ------------------------------------------------------------------
+    # Pushes (recovery demonstrations)
+    # ------------------------------------------------------------------
+
+    @property
+    def perturbs_actions(self) -> bool:
+        """True when pushes are on: the executed action differs from ``label_action`` while a push is under way."""
+        return self._push_size_m > 0.0 and self._push_prob > 0.0
+
+    def _push_pending(self) -> bool:
+        """True from the start of the current phase until its push (if any) has ended."""
+        return self._push_start >= 0 and self._step_count < self._push_end
+
+    def _plan_push(self, num_envs: int, device, dtype) -> None:
+        """At the first step of a phase: decide whether, when and where this phase's push happens."""
+        self._push_start = self._push_end = -1
+        if not self.perturbs_actions or (self._event % _PHASES_PER_OBJECT) not in _PUSH_PHASES:
+            return
+        if torch.rand(1).item() >= self._push_prob:
+            return
+        room = self._events_dt[self._event] - _PUSH_END_MARGIN
+        steps = min(int(torch.randint(_PUSH_STEPS[0], _PUSH_STEPS[1] + 1, (1,)).item()), room)
+        if steps < _PUSH_MIN_STEPS:
+            return
+        start = int(torch.randint(0, min(_PUSH_MAX_START, room - steps) + 1, (1,)).item())
+        angle = torch.rand(num_envs, device=device, dtype=dtype) * (2.0 * math.pi)
+        sideways = self._push_size_m * (0.5 + 0.5 * torch.rand(num_envs, device=device, dtype=dtype))
+        upward = self._push_size_m * 0.5 * torch.rand(num_envs, device=device, dtype=dtype)
+        self._push_peak = torch.stack((sideways * torch.cos(angle), sideways * torch.sin(angle), upward), dim=-1)
+        self._push_start, self._push_end = start, start + steps
+
+    def _push_offset(self) -> torch.Tensor | None:
+        """(num_envs, 3) world-frame offset of the executed target at this step, or None outside a push."""
+        if self._push_peak is None or not (self._push_start <= self._step_count < self._push_end):
+            return None
+        fraction = (self._step_count - self._push_start) / (self._push_end - self._push_start)
+        return math.sin(math.pi * fraction) * self._push_peak
 
     def get_action(self, env) -> torch.Tensor:
         robot = env.scene["robot"]
@@ -392,8 +470,18 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         else:
             target_pos_w, gripper_cmd = self._phase_retreat(drop_pos_w, num_envs, device)
 
-        self._update_target_reached(env, target_pos_w)
-        return self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
+        if self._step_count == 0:
+            self._plan_push(num_envs, device, target_pos_w.dtype)
+        self._update_target_reached(env, target_pos_w, target_quat_w)
+        action = self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
+        if not self.perturbs_actions:
+            self.label_action = None
+            return action
+        self.label_action = action
+        offset = self._push_offset()
+        if offset is None:
+            return action
+        return self._joint_position_franka_action(env, target_pos_w + offset, target_quat_w, gripper_cmd)
 
     # ------------------------------------------------------------------
     # Phase helpers
@@ -474,6 +562,9 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     def reset(self) -> None:
         self._step_count = 0
         self._steps_at_target = 0
+        self._push_start = self._push_end = -1
+        self._push_peak = None
+        self.label_action = None
         self._episode_done = False
         self._event = 0
         self._current_object_idx = 0

@@ -86,12 +86,63 @@ GR00T) need both forms; Diffusion Policy and ACT ignore the text.
 
 The state machine runs fixed-length phases (250, 100, 30, 100, 250, 50, 30 steps per block, 40.5 s
 per episode). When a phase's motion finishes early the arm stands still for the rest of the phase,
-and those frames teach a policy to pause. The profile option `adaptive_phases` ends the approach,
-move-above-box and lower phases once the hand is within 1 cm of its target and slower than 3 cm/s
-for 5 consecutive steps, in every parallel environment (they run in lockstep), and never before 15
-steps. The fixed durations remain the upper bound. Hover, grasp, lift and release keep their
-fixed durations. `v1_mix_adaptive.json` is `v1_mix` with this
-option. We use it only if a pilot shows the same success rate as the fixed phases.
+and those frames teach a policy to pause: the same observation is labelled "wait" early in the pause
+and "go" at its end. The longest pause is the hover above the second and third block. The hand
+reaches its target within about a second (estimated; `idle.png` of the report shows the actual
+share), then waits out the remaining 250 steps. A policy trained on such pauses can stop above a block
+and never descend.
+
+The profile option `adaptive_phases` ends the following phases early:
+
+- the hover, for the second and third block only;
+- the approach;
+- the move above the box;
+- the lowering.
+
+A phase ends once the hand is within 1 cm and 0.1 rad of its target pose, moving slower than
+3 cm/s, for 5 consecutive steps. This must hold in every parallel environment, since they run in
+lockstep, and a phase never ends before 15 steps.
+
+The first block's hover is a timed interpolation from the start pose and has no pause. Grasp, lift
+and release keep their fixed durations. The fixed durations remain the upper bound.
+`v1_mix_adaptive.json` is `v1_mix` with this option. We use it only if a pilot shows the same
+success rate as the fixed phases.
+
+### 3.5 Recovery demonstrations (optional)
+
+A scripted demonstration never leaves its ideal path, so the dataset has no example of what to do
+one centimetre off it. A learned policy makes small errors. Each error leads to a state the data does
+not contain, and the errors grow (compounding error). In this task an error of 1–2 cm above a block is
+enough to miss the grasp.
+
+The profile options `perturbation_cm` and `perturbation_prob` add pushes:
+
+- **Where.** The four travel phases: hover, approach, move above box, and lower.
+- **How often.** With probability `perturbation_prob` per phase.
+- **What happens.** The executed action aims at the target plus an offset that rises and falls
+  over 0.5–1 s, as a half sine.
+- **Offset size.** Sideways, 0.5–1 × `perturbation_cm` in a random direction for each
+  environment. Upward, up to 0.5 × `perturbation_cm`; never downward.
+
+The dataset records the state machine's action toward the true target, not the pushed action. The
+policy therefore sees the hand off its path together with the action that brings it back. This is
+DART (Laskey et al., CoRL 2017): noise is injected into the demonstrator's execution, and the
+demonstrator's own actions are the labels. `generate.py` passes these actions to the LeRobot recorder
+(`set_action_labels`), and it refuses to record pushes with any other recorder.
+
+A push starts in the first 20 steps of a phase and ends at least 5 steps before the phase's fixed
+duration, so it never reaches into the grasp or the release. Adaptive phases do not end during a push.
+
+`v1_mix_perturb.json` is `v1_mix_adaptive` with pushes of up to 1.5 cm in half of the travel phases.
+About 6 pushes of 0.5–1 s fall on each episode, so most frames remain unpushed.
+
+**Cost and evidence.**
+
+- Pushes can make a grasp fail. Failed attempts are not recorded, so the cost is collection time,
+  which the pilot measures.
+- Whether pushes help the policy is measured, not assumed: policies trained on the same number of
+  episodes with and without pushes, evaluated on the same rollout. This is a before-and-after
+  comparison for the report.
 
 ## 4. Measuring and verifying the data
 
@@ -119,11 +170,62 @@ option. We use it only if a pilot shows the same success rate as the fixed phase
   per short cell (that block in the cell, the others in the broad regions, weight = missing
   episodes), which the next session records with.
 
-## 5. Plan and budget
+## 5. Is the data good enough to train on?
 
-1. **Pilot** (no recording): the shipped configuration as a baseline, `v1_mix` and
-   `v1_mix_adaptive`, 20–40 attempts each. Outputs: success rate per scenario, successful
-   episodes per hour, and the choice of fixed or adaptive phases and of `--num_envs`.
+Three questions, answered at different times:
+
+| Question | How it is answered | Nature |
+|---|---|---|
+| Can the team train on it? | `scripts/toy_blocks/check_trainable.py --train-steps 50`. It loads the dataset with `LeRobotDataset`, as `lerobot-train` does, and asserts that the policy inputs are exactly `observation.state` (9) and the `front` and `wrist` cameras (480×640), the inputs `scripts/rollout.py` provides. It also checks that normalization statistics exist and that sampled frames decode with a 16-step action chunk, then runs a short `lerobot-train`. Visual inspection with the LeRobot visualizer completes it. | Pass or fail; required before every upload |
+| Does it cover the conditions the evaluation tests? | The specs (section 4) | Necessary, not sufficient: coverage raises the chance of generalization, it does not guarantee it |
+| Is there enough of it? | A data-scaling curve: the same policy trained on 1/3, 2/3 and all episodes (`--dataset.episodes`) and evaluated on the same rollout. If success still rises from 2/3 to all, more data helps, best in the regions where `store.py compare` locates failures. If it is flat, the bottleneck is the policy or the data quality, not the amount. | Only measurable with training and rollout |
+
+Why the spec values are what they are:
+
+- **Areas.** `object_pose.ttl` covers the public evaluation's ±3 cm square with a margin
+  (±6 cm). The evaluation's edge positions then lie inside the data, not on its border, where
+  learned policies extrapolate poorly. `object_pose_broad.ttl` covers the area the private test
+  may use. It is limited to the reachable part of the table in front of the box, because
+  unreachable corners would only waste collection time (course guidance, `docs/object_pose.md` §3.2).
+- **Cell size.** The course guidance is "how far the object can move before the grasp has to
+  change". The blocks are 4–7 cm, so 3 cm cells near the evaluation layout resolve finer than
+  one block size. The broad spec uses 6–7 cm cells (about one block size): there it checks for
+  blind spots, not density.
+- **Minimum per cell.** 1 would only prove that one example exists. 3 (near the evaluation) and 2
+  (broad) require repeated examples in every neighbourhood. The values also sit well below the
+  expected counts at 300 episodes (≈10 and ≈6 per cell), so a failing cell flags a real hole in
+  the random sampling, not a budget that is too small.
+- **Light.** 3 bins per axis separate dark, medium and bright, and warm, neutral and cool light:
+  the changes that alter the whole image. 8 per cell is about a third of the expected 21.
+- **Wording.** 30 episodes per phrase. Every phrase recurs often enough for a
+  language-conditioned policy to tie it to its block; the expected count is about 150.
+
+These thresholds are engineering judgment calibrated to the planned dataset size, not values
+derived from theory. Their role is to find holes in the data cheaply; the data-scaling curve and
+the rollout comparison decide whether the amount is enough.
+
+**When the policy cannot pick up a block.** Collection cannot guarantee that a policy learns the
+basic skill. That also depends on the policy, its training and the rollout. Collection can remove
+the data-side causes, and rollout videos show which cause applies.
+
+The evaluation counts an episode as a success only when all three blocks are in the box. A policy
+that places two blocks scores the same as one that places none. The number of blocks in the box at
+the end of each rollout episode, read from the video, shows how far the policy gets.
+
+| Symptom in the rollout video | Likely data-side cause | What collection can change |
+|---|---|---|
+| The arm stops above a block, or hesitates, and never descends | Standing-still frames: one observation labelled both "wait" and "go" | Adaptive phases (§3.4); check `idle.png` |
+| The gripper closes 1–2 cm beside the block, and the arm carries on empty | No examples off the ideal path | Pushes (§3.5); more episodes near the evaluation layout |
+| Failures only in some table areas or light conditions | Sparse data there | `store.py compare`, then a targeted profile (§6, step 5) |
+| Moves toward the wrong block | Ambiguous order (not expected here) | None needed: the state machine always takes green, blue, red, whatever the wording |
+| Nothing sensible, even at positions well inside the data | Training settings, or a mismatch between data and rollout | `check_trainable.py`, then the training settings |
+
+## 6. Plan and budget
+
+1. **Pilot** (no recording): the shipped configuration as a baseline, plus `v1_mix`,
+   `v1_mix_adaptive` and `v1_mix_perturb`, 20–40 attempts each. Outputs: success rate per
+   scenario, successful episodes per hour, the choice of fixed or adaptive phases, whether to
+   record with pushes, and `--num_envs`.
 2. **Round 1**: `toyblocks-v1`, about 300 successful episodes in sessions of about 120 attempts,
    each with its own seed. Run verify and the report after each session.
 3. **Gap filling**: sessions with `fill_profile.json` until the specs are met.
@@ -138,16 +240,16 @@ option. We use it only if a pilot shows the same success rate as the fixed phase
 Recording time is `target episodes / successful episodes per hour`; the pilot measures the
 denominator. The GPU instance (RTX 6000 Ada) costs 0.72 credits per hour.
 
-| Measured in the pilot (to fill in) | Baseline | v1_mix | v1_mix_adaptive |
-|---|---|---|---|
-| Success rate, `eval_dense` | — | | |
-| Success rate, `broad` | — | | |
-| Success rate, overall | | | |
-| Successful episodes per hour | | | |
-| Mean episode length (s) | | | |
-| Standing-still frames (%) | | | |
+| Measured in the pilot (to fill in) | Baseline | v1_mix | v1_mix_adaptive | v1_mix_perturb |
+|---|---|---|---|---|
+| Success rate, `eval_dense` | — | | | |
+| Success rate, `broad` | — | | | |
+| Success rate, overall | | | | |
+| Successful episodes per hour | | | | |
+| Mean episode length (s) | | | | |
+| Standing-still frames (%) | | | | |
 
-## 6. Reproducibility
+## 7. Reproducibility
 
 - Every session's attempt log starts with a header: time, seed, number of environments, the
   applied profile and the git commit of the code.
@@ -156,10 +258,12 @@ denominator. The GPU instance (RTX 6000 Ada) costs 0.72 credits per hour.
 - Each session uses its own explicit seed. Reusing a seed would repeat the same layouts.
 - The upload prints the Hub commit id. Training runs can pin it with `--revision`.
 
-## 7. Limitations
+## 8. Limitations
 
-- Scripted demonstrations are near-deterministic for a given layout. They teach one way to do
-  the task, and recovery behaviour is absent.
+- Scripted demonstrations are near-deterministic for a given layout and teach one way to do the
+  task. Pushes (§3.5) add recovery from small deviations of the hand. They do not cover a failed
+  grasp or a dropped block, because failed attempts are not recorded and the state machine never
+  re-grasps.
 - Only start positions, light and wording vary. Block orientation, colours and the box position
   are fixed, as in the evaluation.
 - Success rates in the broad regions are unknown until the pilot. If the state machine fails

@@ -33,6 +33,9 @@ Example (see ``collection_profiles/toy_blocks/*.json`` for complete files)::
       "state_machine": {"adaptive_phases": false}
     }
 
+``state_machine`` may also hold ``"perturbation_cm"`` and ``"perturbation_prob"``: pushes that make
+recovery demonstrations (see the toy-blocks state machine; recording them needs the LeRobot recorder).
+
 Everything except ``objects`` is optional; a missing section keeps the task configuration's value.
 
 The parsing and sampling code is plain Python (no Isaac Lab), so profiles can be checked anywhere::
@@ -54,6 +57,13 @@ PROFILE_VERSION = 1
 # Options the state machines read from ``env.cfg.state_machine_options`` (see the toy-blocks state machine).
 KNOWN_STATE_MACHINE_OPTIONS: dict[str, type] = {
     "adaptive_phases": bool,
+    "perturbation_cm": float,  # push size for recovery demonstrations, cm (0: off)
+    "perturbation_prob": float,  # share of the travel phases that get a push (default 0.5 when pushes are on)
+}
+# Allowed range of each numeric state-machine option.
+_STATE_MACHINE_OPTION_RANGES: dict[str, tuple[float, float]] = {
+    "perturbation_cm": (0.0, 5.0),
+    "perturbation_prob": (0.0, 1.0),
 }
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -283,9 +293,21 @@ def parse_profile(data: dict, source: str = "") -> CollectionProfile:
         expected = KNOWN_STATE_MACHINE_OPTIONS.get(key)
         if expected is None:
             errors.append(f"unknown state_machine option '{key}' (known: {sorted(KNOWN_STATE_MACHINE_OPTIONS)})")
+        elif expected is float:
+            low, high = _STATE_MACHINE_OPTION_RANGES[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                errors.append(f"state_machine.{key} must be a number, got {value!r}")
+            elif not low <= value <= high:
+                errors.append(f"state_machine.{key} must be in [{low}, {high}], got {value!r}")
         elif not isinstance(value, expected):
             errors.append(f"state_machine.{key} must be {expected.__name__}, got {value!r}")
-    sm_options = {k: v for k, v in sm_options.items() if not k.startswith("_")}
+    if "perturbation_prob" in sm_options and "perturbation_cm" not in sm_options:
+        errors.append("state_machine.perturbation_prob has no effect without state_machine.perturbation_cm")
+    sm_options = {
+        k: float(v) if KNOWN_STATE_MACHINE_OPTIONS.get(k) is float and isinstance(v, (int, float)) else v
+        for k, v in sm_options.items()
+        if not k.startswith("_")
+    }
 
     if errors:
         raise ProfileError(errors, source)
