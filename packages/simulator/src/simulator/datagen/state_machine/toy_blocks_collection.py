@@ -47,6 +47,13 @@ _RELEASE_Z_OFFSET = 0.15
 _GRIPPER_DOWN_ROLL_W = math.pi
 _GRIPPER_DOWN_PITCH_W = 0.0
 _GRIPPER_DOWN_YAW_OFFSET_RANGE = (-0.15, 0.15)
+# Narrower yaw jitter for objects whose grasp tolerates less. Bridge (green): measured in Isaac Sim 5.1
+# (128 grasps, total offset _GRASP_YAW_OFFSET_PER_OBJECT + jitter swept 0.03-0.53 rad), the grasp held in
+# 42/48 between 0.295 and 0.461 rad but dropped at both ends of 0.378 +- 0.15 (0.228: 3/8, 0.495: 5/8),
+# where the closing fingers spin the block out. +- 0.08 keeps the jitter inside that band.
+_GRIPPER_DOWN_YAW_OFFSET_RANGE_PER_OBJECT: dict[str, tuple[float, float]] = {
+    "green_block": (-0.08, 0.08),
+}
 # Grasp yaw bias (rad) on top of the object's world yaw, before the random
 # jitter. π/2 because the gripper's fingers open along the EE local Y axis,
 # 90° from the detected object +x heading. Per-USD orientation correction
@@ -95,8 +102,11 @@ _DROP_XY_OFFSET_PER_OBJECT: dict[str, tuple[float, float]] = {
 # and in the task configuration): every block root inside the storage-box footprint shrunk by 1 cm, in the
 # box's own frame, and 0-11 cm above the box root (the box bottom). The ranges are in the box frame; the
 # box is yawed by 90 degrees, so box x is world y. An episode is recorded only when it passes this test
-# shrunk by a further ``_SUCCESS_MARGIN`` on every side, so no recorded demonstration ends with a block on
-# the rim or just outside a wall, which the evaluation would grade as a failure.
+# shrunk by a further ``_SUCCESS_MARGIN`` at the walls (both sides in x and y) and at the top (z upper
+# bound), so no recorded demonstration ends with a block on the rim or just outside a wall, which the
+# evaluation would grade as a failure. The z lower bound gets no margin: a block lying on the box floor has
+# its root only the floor thickness above the box root (the triangle measured 0.0049-0.0050 m in Isaac
+# Sim 5.1), so a margin there rejected correctly placed blocks at random.
 # (The original state machine checked +-12 cm in world x/y and +-8 cm in z around the box root: it accepted
 # blocks up to 1.5 cm outside the box's side walls and rejected none on the rim.)
 _EVAL_SUCCESS_X_RANGE = (-0.1425, 0.1332)
@@ -201,11 +211,16 @@ def _blocks_in_box(env, object_names, margin: float = 0.0) -> torch.Tensor:
     box_pos_w = box.data.root_pos_w
     box_quat_w = box.data.root_quat_w
     inside = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-    ranges = (_EVAL_SUCCESS_X_RANGE, _EVAL_SUCCESS_Y_RANGE, _EVAL_SUCCESS_Z_RANGE)
+    # (range, margin at the low end, margin at the high end) per box axis; no margin at the box floor.
+    limits = (
+        (_EVAL_SUCCESS_X_RANGE, margin, margin),
+        (_EVAL_SUCCESS_Y_RANGE, margin, margin),
+        (_EVAL_SUCCESS_Z_RANGE, 0.0, margin),
+    )
     for obj_name in object_names:
         offset = quat_apply_inverse(box_quat_w, env.scene[obj_name].data.root_pos_w - box_pos_w)
-        for axis, (low, high) in enumerate(ranges):
-            inside &= (offset[:, axis] > low + margin) & (offset[:, axis] < high - margin)
+        for axis, ((low, high), low_margin, high_margin) in enumerate(limits):
+            inside &= (offset[:, axis] > low + low_margin) & (offset[:, axis] < high - high_margin)
     return inside
 
 
@@ -433,7 +448,8 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
             device,
             obj_quat_w.dtype,
             #yaw_offset=_GRASP_YAW_OFFSET,
-            yaw_offset=_GRASP_YAW_OFFSET_PER_OBJECT.get(obj_name, 0.0)
+            yaw_offset=_GRASP_YAW_OFFSET_PER_OBJECT.get(obj_name, 0.0),
+            jitter_range=_GRIPPER_DOWN_YAW_OFFSET_RANGE_PER_OBJECT.get(obj_name, _GRIPPER_DOWN_YAW_OFFSET_RANGE),
         )
 
         grasp_anchor_w = _retreat_xy_toward(
@@ -654,12 +670,13 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         device: torch.device,
         dtype: torch.dtype,
         yaw_offset: float = 0.0,
+        jitter_range: tuple[float, float] = _GRIPPER_DOWN_YAW_OFFSET_RANGE,
     ) -> torch.Tensor:
         if self._gripper_down_yaw_w is None or self._gripper_down_yaw_w.shape[0] != num_envs:
             base_yaw = _yaw_from_quat_wxyz(obj_quat_w).to(device=device, dtype=dtype)
             self._gripper_down_yaw_offset_w = torch.empty(num_envs, device=device, dtype=dtype).uniform_(
-                _GRIPPER_DOWN_YAW_OFFSET_RANGE[0],
-                _GRIPPER_DOWN_YAW_OFFSET_RANGE[1],
+                jitter_range[0],
+                jitter_range[1],
             )
             self._gripper_down_yaw_w = (
                 base_yaw + yaw_offset + self._gripper_down_yaw_offset_w
