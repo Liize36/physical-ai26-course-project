@@ -144,6 +144,54 @@ About 6 pushes of 0.5–1 s fall on each episode, so most frames remain unpushed
   episodes with and without pushes, evaluated on the same rollout. This is a before-and-after
   comparison for the report.
 
+### 3.6 Grasp retries (second round, from evaluation feedback)
+
+**The feedback.** Rollouts of a GR00T N1.5 policy trained on `toyblocks-v1` (one epoch, 50 episodes
+on the public evaluation, seed 42) showed that a missed grasp ends the attempt. In all 23 episodes
+where the green block was not lifted, the gripper touched the block and nudged it 1.7–4.4 cm, but
+the policy never grasped again. Every successful grasp happened 5.7–11.5 s into the episode, and
+successful episodes finished in 36–44 s, leaving at least 16 s for a second try. The cause on the
+data side: `toyblocks-v1` keeps only attempts whose three grasps all succeeded at the first try, and
+its pushes (§3.5) end before the grasp. The data never shows a closed, empty gripper next to a block,
+so the policy has no example of what to do after a miss.
+
+**The design.** The profile option `retry_prob` adds demonstrations of a missed grasp and its
+correction:
+
+- **Which rounds and blocks.** In a share `retry_prob` of the rounds, one block, chosen at random,
+  gets a deliberately missed first grasp. All environments of a round run in lockstep (§3.4), so they
+  share the block and the timing; the kind and size of the miss is drawn per environment.
+- **The miss.** The executed approach and close aim beside the block (3–4.5 cm across the fingers'
+  closing direction, so the fingers come down beside the block and may brush and nudge it, as in the
+  rollouts) or above it (6–9 cm higher, closing on air), half and half.
+- **Noticing it.** 30 steps (0.5 s) into the lift, the block has not risen more than 1.5 cm and the
+  fingers have closed to less than 1 cm apart.
+- **The correction.** The arm opens the gripper and backs off to 10 cm above the block's current
+  position, re-aiming at its current yaw. The back-off ends as soon as the hand is there and at rest
+  (at most 90 steps). The normal approach, grasp and lift of the same block follow, then the rest of
+  the episode.
+- **Labels.** During the missed approach and close, the dataset records the action toward the true
+  grasp (the same mechanism as the pushes, §3.5), so it never teaches aiming beside the block. What it
+  shows is the miss, the empty lift, the back-off and the second grasp.
+- **What is recorded.** Success is unchanged: all three blocks in the box. An environment whose
+  planned miss grasped the block after all shows no retry; it is not recorded.
+- **Time.** One retry adds about 4 s to a 41 s demonstration; there is at most one per episode, so the
+  demonstration stays well inside the 60 s evaluation episode.
+
+`v2_retry.json` is `v1_mix_perturb` (the profile of `toyblocks-v1`) with `retry_prob` 0.8. Positions,
+light, wording, pushes and the demonstration style are unchanged, so the two datasets can be trained
+on together: `toyblocks-v1` provides first-try grasps, `toyblocks-v2-retry` mostly retries. The
+attempt log records, per attempt, the block, the kind of miss, whether it missed, the block's rise and
+the finger gap at the check (`retry_*` fields); `attempt_stats.py` summarises them.
+
+**Why not retry after natural failures.** The environments of a round share one timeline. A retry
+triggered by one environment's failed grasp would make every other environment open its gripper and
+drop the block it holds. Planned misses keep all environments on the same timeline.
+
+**Evidence.** Policies trained on `toyblocks-v1` alone and on `toyblocks-v1` plus
+`toyblocks-v2-retry`, evaluated on the same rollout: the success rate, and how often a policy grasps
+again after a miss (counted from the rollout videos or the block trajectories).
+
 ## 4. Measuring and verifying the data
 
 - **Attempt log.** `--attempt_log` writes one JSON line per attempt, successful or not, with its

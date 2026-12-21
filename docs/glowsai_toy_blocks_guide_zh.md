@@ -358,11 +358,55 @@ python scripts/store.py compare --store stores/toyblocks-v1 \
 |---|---|---|
 | 手臂停在積木上方不下去，或一直猶豫 | 資料裡有「手臂停著不動」的畫面：同一個畫面有時接「等」、有時接「走」 | 用 `v1_mix_adaptive` 或 `v1_mix_perturb`；看 `idle.png` 的停頓比例 |
 | 夾子在積木旁邊 1–2 cm 處合起來，然後空手繼續 | 示範永遠走完美路線，policy 偏一點就不知道怎麼修正 | 用 `v1_mix_perturb`（擾動示範）；評估範圍附近多錄一些 |
+| 夾空（或把積木推開）之後不會再夾一次 | 資料裡每次都一次夾成功，沒有「夾空 → 重夾」的示範 | 用 `v2_retry`（10.1 節）錄重夾示範，和 v1 一起訓練 |
 | 只在某些位置或某些燈光下失敗 | 那一區的資料太少 | 本節開頭的 `store.py compare`，針對弱區寫新 profile 補錄 |
 | 去抓錯的積木 | 抓取順序不一致（這份資料不會發生：不論指令怎麼寫，state machine 一律綠→藍→紅） | 不需要改 |
 | 完全亂動，連資料最密集的位置也一樣 | 多半不是資料問題：訓練設定、或資料與 rollout 對不上 | 先跑 `check_trainable.py`，再和負責訓練的組員看設定 |
 
 這張表也可以直接放進報告的 Data Quality Analysis：「看到什麼症狀 → 改了什麼資料 → 前後成功率」，正好是課程要的 before-and-after 證據。
+
+### 10.1 第二輪：重夾示範（`v2_retry`）
+
+**為什麼要錄**：GR00T（v1 訓練 1 epoch）的評估裡，綠積木沒夾起來的 23 回合全部是「碰到積木、把它推開 1.7–4.4 cm，之後再也沒有重夾」。v1 只收三個都一次夾成功的嘗試，資料裡從來沒有「夾空之後怎麼辦」的例子，所以 policy 學不到重夾。
+
+**`v2_retry` 做什麼**（細節見設計文件 §3.6）：
+
+- 80% 的回合裡，隨機挑一個積木，第一次故意夾偏：一半夾在積木旁邊 3–4.5 cm（手指可能擦到、推動積木，跟 rollout 看到的一樣），一半在積木上方 6–9 cm 合起夾爪（夾到空氣）。
+- 抬起 0.5 秒後檢查：積木沒跟著升高、夾爪合到底 → 張開夾爪，退到積木**目前位置**上方 10 cm，重新對準角度，再正常下去夾一次。
+- 夾偏的那段，資料集記的是「往正確位置去」的動作（跟擾動示範一樣），所以不會教 policy 故意夾偏；它學到的是「夾空 → 發現 → 退開 → 重夾」。
+- 成功的定義不變：三個都要進盒子才錄。故意夾偏卻意外夾起來的 env 沒有重夾過程，**不錄**。
+- 每個 episode 最多重夾一次，大約多 4 秒（約 45 秒），離評估的 60 秒還有餘裕。
+- 其他設定（位置、燈光、用詞、擾動、示範動作的風格）都和 v1 的 `v1_mix_perturb` 一樣，所以 v1 和 v2 可以合在一起訓練：v1 提供一次成功的抓取，v2 提供大部分的重夾。
+
+**先 pilot**（不錄，約 15 分鐘）：
+
+```bash
+bash scripts/toy_blocks/collect.sh --pilot --profile v2_retry --attempts 40 --seed 21
+python3 scripts/toy_blocks/attempt_stats.py outputs/collection/pilot_v2_retry/attempts_*.jsonl
+```
+
+終端機開頭要看到 `grasp retries on`。`attempt_stats` 會多一段 *Grasp retries*，看這幾個數字：
+
+| 數字 | 意思 | 不理想時 |
+|---|---|---|
+| 故意夾偏真的夾空的比例（miss rate） | 低代表「故意夾偏」常常還是夾起來了（那些 env 不錄，浪費時間） | 看 *By kind of miss* 是 side 還是 high 偏低；side 偏低可把 `_RETRY_SIDE_M` 加大，high 偏低把 `_RETRY_HIGH_M` 加大 |
+| 夾空之後重夾成功的比例 | 低代表重夾本身有問題 | 用 `--gui --pilot --attempts 4` 在 VNC 看重夾那段；`stopped_at` 是 `xxx:backoff` 或 `xxx:3r` 表示停在退開或重夾後的抬起 |
+| 錄到的 episode 有重夾的比例 | 目標是大部分（7 成以上） | 太低就把 profile 的 `retry_prob` 提高到 0.9–1.0 |
+
+每次嘗試的 `retry_block_rise_m`（檢查時積木升高多少）和 `retry_finger_gap_m`（夾爪張開多少）也在 `attempts_*.jsonl` 裡，判斷門檻不對時看這兩個值。
+
+**正式錄**：和 v1 一樣可以 4 個行程平行錄再合併（做法見 `scripts/toy_blocks/merge_datasets.py` 開頭的說明），seed 不要和 v1 重複，例如：
+
+```bash
+bash scripts/toy_blocks/collect.sh --name toyblocks-v2-retry-p1 --profile v2_retry --attempts 56 \
+    --num-envs 8 --seed 201 -- --dataset_file ./outputs/collection/toyblocks-v2-retry-p1/recorder_placeholder.hdf5
+# p2..p4 用 seed 202..204，錄完：
+python scripts/toy_blocks/merge_datasets.py toyblocks-v2-retry toyblocks-v2-retry-p1 toyblocks-v2-retry-p2 toyblocks-v2-retry-p3 toyblocks-v2-retry-p4
+```
+
+錄完一樣跑 `verify.sh`、`dataset_report.py`、`check_trainable.py`，再上傳 `toyblocks-v2-retry`。
+
+給組員的建議：用 v1 + v2 一起訓練（`python scripts/toy_blocks/merge_datasets.py toyblocks-v1v2 toyblocks-v1 toyblocks-v2-retry` 合成一份；新機器上要先用 `hf download $HF_USER/toyblocks-v1 --repo-type dataset --local-dir datasets/$HF_USER/toyblocks-v1` 把 v1 拉回來），和只用 v1 的模型在**同一組評估（seed 42）**比較成功率，並數一下「夾空後有沒有重夾」。這就是報告的 before-and-after。
 
 ---
 

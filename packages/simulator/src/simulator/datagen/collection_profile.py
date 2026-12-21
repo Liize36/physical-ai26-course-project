@@ -34,7 +34,8 @@ Example (see ``collection_profiles/toy_blocks/*.json`` for complete files)::
     }
 
 ``state_machine`` may also hold ``"perturbation_cm"`` and ``"perturbation_prob"``: pushes that make
-recovery demonstrations (see the toy-blocks state machine; recording them needs the LeRobot recorder).
+recovery demonstrations (see the toy-blocks state machine; recording them needs the LeRobot recorder),
+and ``"retry_prob"``: rounds in which one grasp deliberately misses and the arm backs off and grasps again.
 
 Everything except ``objects`` is optional; a missing section keeps the task configuration's value.
 
@@ -59,11 +60,13 @@ KNOWN_STATE_MACHINE_OPTIONS: dict[str, type] = {
     "adaptive_phases": bool,
     "perturbation_cm": float,  # push size for recovery demonstrations, cm (0: off)
     "perturbation_prob": float,  # share of the travel phases that get a push (default 0.5 when pushes are on)
+    "retry_prob": float,  # share of the rounds with one deliberately missed grasp and its retry (0: off)
 }
 # Allowed range of each numeric state-machine option.
 _STATE_MACHINE_OPTION_RANGES: dict[str, tuple[float, float]] = {
     "perturbation_cm": (0.0, 5.0),
     "perturbation_prob": (0.0, 1.0),
+    "retry_prob": (0.0, 1.0),
 }
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")

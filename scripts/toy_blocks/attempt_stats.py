@@ -80,6 +80,41 @@ def _group(attempts: list[dict], key) -> dict[str, dict]:
     }
 
 
+def summarize_retries(attempts: list[dict]) -> dict | None:
+    """Grasp retries (profile option ``retry_prob``): how often the deliberate miss missed, and how often the
+    attempt then succeeded, overall, per block and per kind of miss. None when the log has no retries."""
+    planned = [a for a in attempts if a.get("retry_block")]
+    if not planned:
+        return None
+    logged = [a for a in attempts if "retry_block" in a]
+    missed = [a for a in planned if a.get("retry_missed")]
+
+    def table(key) -> dict[str, dict]:
+        groups: dict[str, list[dict]] = defaultdict(list)
+        for attempt in planned:
+            groups[str(key(attempt))].append(attempt)
+        out = {}
+        for name, items in sorted(groups.items()):
+            hit = [a for a in items if a.get("retry_missed")]
+            ok = sum(bool(a.get("success")) for a in hit)
+            out[name] = {"planned": len(items), "missed": len(hit), "recorded": ok, "retry_success_rate": _rate(ok, len(hit))}
+        return out
+
+    without = [a for a in logged if not a.get("retry_block")]
+    recorded_with = sum(bool(a.get("success")) for a in missed)
+    recorded_without = sum(bool(a.get("success")) for a in without)
+    return {
+        "rounds_share_with_retry": _rate(len(planned), len(logged)),
+        "planned": len(planned),
+        "missed": len(missed),
+        "miss_rate": _rate(len(missed), len(planned)),
+        "retry_success_rate": _rate(recorded_with, len(missed)),
+        "share_of_recorded_with_retry": _rate(recorded_with, recorded_with + recorded_without),
+        "by_block": table(lambda a: a.get("retry_block")),
+        "by_miss": table(lambda a: a.get("retry_miss") or "(none)"),
+    }
+
+
 def summarize(sessions: list[Session]) -> dict:
     """Success rates overall, per scenario, per wording, and where the failed attempts stopped."""
     attempts = [a for s in sessions for a in s.attempts]
@@ -120,6 +155,7 @@ def summarize(sessions: list[Session]) -> dict:
         "sessions_without_end": sum(s.end is None for s in sessions),
         "seeds": [s.header.get("seed") for s in sessions],
         "profiles": sorted({(s.header.get("collection_profile") or {}).get("profile", "(none)") for s in sessions}),
+        "retries": summarize_retries(attempts),
     }
 
 
@@ -147,6 +183,18 @@ def format_summary(summary: dict) -> str:
     if summary["failures_by_reason"]:
         lines.append("Failed attempts, by reason: " + ", ".join(f"{k} {v}" for k, v in summary["failures_by_reason"].items()))
         lines.append("Failed attempts, where the state machine was (block:phase): " + ", ".join(f"{k} {v}" for k, v in list(summary["failures_stopped_at"].items())[:8]))
+    retries = summary.get("retries")
+    if retries:
+        lines.append(
+            f"Grasp retries: planned in {retries['planned']} attempts ({_pct(retries['rounds_share_with_retry']).strip()} of the attempts); "
+            f"the deliberate miss missed in {retries['missed']} ({_pct(retries['miss_rate']).strip()}); "
+            f"{_pct(retries['retry_success_rate']).strip()} of those succeeded after the retry"
+        )
+        lines.append(f"  Share of the recorded episodes that show a retry: {_pct(retries['share_of_recorded_with_retry']).strip()}")
+        for title, key in (("  By block", "by_block"), ("  By kind of miss", "by_miss")):
+            lines.append(title + " (planned / missed / recorded):")
+            for name, row in retries[key].items():
+                lines.append(f"    {name:<14} {row['planned']:>5} / {row['missed']:<5} / {row['recorded']:<5} {_pct(row['retry_success_rate'])}")
     if summary["unseparated_layouts"]:
         lines.append(f"WARNING: {summary['unseparated_layouts']} layout(s) could not keep the blocks apart; widen the profile's regions")
     if summary["sessions_without_end"]:

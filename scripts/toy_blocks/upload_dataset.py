@@ -107,6 +107,8 @@ def collection_summary(root: Path) -> dict:
             continue
         if float(options.get("perturbation_cm") or 0) > 0:
             pushes[path.stem.removeprefix("profile_")] = float(options["perturbation_cm"])
+        if float(options.get("retry_prob") or 0) > 0:
+            result.setdefault("retries", {})[path.stem.removeprefix("profile_")] = float(options["retry_prob"])
     if pushes:
         result["pushes"] = pushes
     if logs:
@@ -162,6 +164,13 @@ def dataset_card(repo_id: str, info: dict, collection: dict) -> str:
         lines.append(f"- Recovery demonstrations ({sizes}): in some travel phases the hand was pushed off its path for 0.5-1 s.")
         lines.append("  The `action` column holds the state machine's action toward the true target (the correction), not the")
         lines.append("  pushed action that was executed, so the data shows how to return to the path.")
+    if collection.get("retries"):
+        shares = ", ".join(f"{name} {prob:.0%} of the rounds" for name, prob in collection["retries"].items())
+        lines.append(f"- Grasp retries ({shares}): one block's first grasp missed on purpose (beside the block or above it);")
+        lines.append("  the arm noticed that the block did not rise, opened, backed off and grasped again. During the missed")
+        lines.append("  approach the `action` column holds the action toward the true grasp. Episodes whose planned miss grasped")
+        lines.append("  the block after all were not recorded. `collection_logs/attempts_*.jsonl` lists, per attempt, the block")
+        lines.append("  and the kind of miss (`retry_block`, `retry_miss`).")
     attempts = collection.get("attempts")
     if attempts:
         lines.append(f"- Sessions: {attempts['sessions']} (seeds {attempts['seeds']}); state-machine success {attempts['successes']}/{attempts['attempts']} attempts.")

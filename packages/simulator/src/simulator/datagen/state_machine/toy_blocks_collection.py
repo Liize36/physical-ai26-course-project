@@ -153,6 +153,32 @@ _PUSH_MIN_STEPS = 20  # skip the push when the phase leaves less room than this
 _PUSH_MAX_START = 20
 _PUSH_END_MARGIN = 5
 
+# Optional grasp retries (collection profile ``"state_machine": {"retry_prob": 0.8}``): demonstrations of a
+# failed grasp and its correction. A scripted grasp almost never fails, so a policy trained on it has never
+# seen what to do after closing the gripper beside a block; in rollouts it then lifts the empty gripper and
+# carries on. In a share ``retry_prob`` of the rounds, one block (chosen at random, the same for all envs: they
+# run in lockstep) gets a deliberately missed first grasp: the executed approach and close aim beside the
+# block (``side``, which may touch and nudge it, as policies do) or above it (``high``, closing on air),
+# per env at random. ``_RETRY_CHECK_STEPS`` into the lift the state machine looks: if the block has not risen
+# and the fingers closed on nothing, the arm opens the gripper and backs off to ``_RETRY_BACKOFF_Z`` above the
+# block's current position (re-aiming at its current yaw), then approaches, grasps and lifts again with the
+# normal phases. During the missed approach and close the recorder stores the action toward the true grasp
+# (as for pushes), so the dataset never teaches aiming beside the block; the miss, the noticing and the retry
+# are what it shows. An env whose deliberate miss grasped the block after all ("not missed") cannot show a
+# retry: it is not recorded. One retry per episode keeps the demonstration well inside the 60 s evaluation
+# episode (about 4 s longer than one without).
+_RETRY_SIDE_SHARE = 0.5  # share of the misses aimed beside the block; the others close above it
+_RETRY_SIDE_M = (0.030, 0.045)  # side miss: offset across the closing direction of the fingers, m
+_RETRY_HIGH_M = (0.06, 0.09)  # high miss: the approach and close aim this much higher, m
+_RETRY_CHECK_STEPS = 30  # lift steps before the state machine checks the grasp (0.5 s at 60 Hz)
+_RETRY_LIFTED_M = 0.015  # block risen more than this since the close: grasped
+_RETRY_HOLDING_GAP_M = 0.01  # finger gap wider than this at the check: something is between the fingers
+_RETRY_BACKOFF_Z = 0.10  # back off to this height above the block before the second approach, m
+_RETRY_BACKOFF_STEPS = 90  # longest back-off; it ends earlier once the hand is there and at rest
+_RETRY_BACKOFF_POS_TOL = 0.015  # m
+_RETRY_BACKOFF_SPEED_TOL = 0.05  # m/s
+_FRANKA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
+
 _FRANKA_REST_JOINT_POS = {
     "panda_joint1": 0.0,
     "panda_joint2": -math.pi / 4.0,
@@ -259,7 +285,11 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     The action vector is ``[panda_joint1, ..., panda_joint7, gripper]``.
     """
 
-    MAX_STEPS: int = len(_OBJECT_NAMES) * sum(_PHASE_DURATIONS_PER_OBJECT) + 100
+    # The last term is the longest grasp retry: the back-off plus a second approach, grasp and lift.
+    MAX_STEPS: int = (
+        len(_OBJECT_NAMES) * sum(_PHASE_DURATIONS_PER_OBJECT) + 100
+        + _RETRY_CHECK_STEPS + _RETRY_BACKOFF_STEPS + sum(_PHASE_DURATIONS_PER_OBJECT[1:4])
+    )
 
     def __init__(self) -> None:
         self._step_count: int = 0
@@ -283,7 +313,19 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._push_start: int = -1  # step of the current phase where its push starts; -1: no push in this phase
         self._push_end: int = -1
         self._push_peak: torch.Tensor | None = None  # (num_envs, 3) offset at the middle of the push, m
-        # The action toward the true target, for the recorder when pushes are on (None when they are off).
+        self._finger_joint_ids: list[int] = []
+        self._retry_prob: float = 0.0
+        self._retry_block: int = -1  # index of this round's block with a missed first grasp; -1: none
+        self._retry_stage: int = 0  # 0 before the check, 1 backing off, 2 after the back-off
+        self._backoff_steps: int = 0
+        self._miss_offset: torch.Tensor | None = None  # (num_envs, 3) aim offset of the missed grasp, m
+        self._miss_side: torch.Tensor | None = None  # (num_envs,) bool: side miss (else high)
+        self._block_z_at_close: torch.Tensor | None = None  # (num_envs,) block height when the close started
+        self._not_missed: torch.Tensor | None = None  # (num_envs,) bool: the deliberate miss grasped the block
+        self._check_rise: torch.Tensor | None = None  # (num_envs,) block rise at the check, m (attempt log)
+        self._check_gap: torch.Tensor | None = None  # (num_envs,) finger gap at the check, m (attempt log)
+        self._num_envs: int = 0
+        # The action toward the true target, for the recorder when pushes or retries are on (None when off).
         self.label_action: torch.Tensor | None = None
 
     # ------------------------------------------------------------------
@@ -303,13 +345,22 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
                 f"[ToyBlocksCollectionStateMachine] pushes on: up to {self._push_size_m * 100:.1f} cm in "
                 f"{self._push_prob:.0%} of the travel phases; the recorder stores the unpushed action."
             )
+        self._retry_prob = float(options.get("retry_prob", 0.0))
+        if self._retry_prob > 0.0:
+            print(
+                f"[ToyBlocksCollectionStateMachine] grasp retries on: in {self._retry_prob:.0%} of the rounds one "
+                "block's first grasp misses on purpose and the arm grasps it again; the recorder stores the "
+                "action toward the true grasp during the miss."
+            )
+        self._num_envs = env.num_envs
         robot = env.scene["robot"]
         self._ee_body_idx = _find_body_index(robot, _EE_BODY_NAME)
         joint_names = list(robot.data.joint_names)
-        missing = [j for j in _FRANKA_ARM_JOINT_NAMES if j not in joint_names]
+        missing = [j for j in _FRANKA_ARM_JOINT_NAMES + _FRANKA_FINGER_JOINT_NAMES if j not in joint_names]
         if missing:
             raise ValueError(f"Missing Franka joints {missing} in {joint_names}")
         self._arm_joint_ids = [joint_names.index(j) for j in _FRANKA_ARM_JOINT_NAMES]
+        self._finger_joint_ids = [joint_names.index(j) for j in _FRANKA_FINGER_JOINT_NAMES]
 
         if self._ee_body_idx < 0:
             raise ValueError(f"Could not find body '{_EE_BODY_NAME}' in Franka.")
@@ -334,8 +385,18 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._rest_ee_pos_w = self._ee_pos_w(robot).clone()
 
     def success_mask(self, env) -> torch.Tensor:
-        """(num_envs,) bool: which envs completed the task, by the evaluation's test with a safety margin."""
-        return _blocks_in_box(env, _OBJECT_NAMES, margin=_SUCCESS_MARGIN)
+        """(num_envs,) bool: which envs completed the task, by the evaluation's test with a safety margin.
+
+        In a round with a grasp retry, an env also needs the retry to have happened and its deliberate miss
+        to have missed: otherwise its episode does not show the correction it was planned for.
+        """
+        ok = _blocks_in_box(env, _OBJECT_NAMES, margin=_SUCCESS_MARGIN)
+        if self._retry_block >= 0:
+            if self._retry_stage != 2:
+                return torch.zeros_like(ok)
+            if self._not_missed is not None:
+                ok &= ~self._not_missed
+        return ok
 
     def check_success(self, env) -> bool:
         """True when every env completed the task."""
@@ -373,6 +434,17 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
 
     def _update_target_reached(self, env, target_pos_w: torch.Tensor, target_quat_w: torch.Tensor) -> None:
         """Adaptive phases: count consecutive steps at which the hand is at its target pose and at rest in every env."""
+        if self._retry_stage == 1:
+            # The back-off always ends once the hand is there (it is short; a fixed length would leave a pause).
+            robot = env.scene["robot"]
+            error = torch.linalg.norm(target_pos_w - self._ee_pos_w(robot), dim=-1)
+            rot_error = torch.linalg.norm(
+                axis_angle_from_quat(_shortest_quat(quat_mul(target_quat_w, quat_inv(self._ee_quat_w(robot))))), dim=-1
+            )
+            speed = torch.linalg.norm(robot.data.body_lin_vel_w[:, self._ee_body_idx, :], dim=-1)
+            there = (error < _RETRY_BACKOFF_POS_TOL) & (rot_error < _ADAPTIVE_ROT_TOL) & (speed < _RETRY_BACKOFF_SPEED_TOL)
+            self._steps_at_target = self._steps_at_target + 1 if bool(there.all().item()) else 0
+            return
         phase = self._event % _PHASES_PER_OBJECT
         adaptive = self._adaptive_phases and phase in _ADAPTIVE_PHASES and not (phase == 0 and self._current_object_idx == 0)
         if not adaptive or self._push_pending():
@@ -393,7 +465,12 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
 
     @property
     def perturbs_actions(self) -> bool:
-        """True when pushes are on: the executed action differs from ``label_action`` while a push is under way."""
+        """True when pushes or grasp retries are on: the executed action then differs from ``label_action``
+        while a push or a deliberate miss is under way."""
+        return self._pushes_on or self._retry_prob > 0.0
+
+    @property
+    def _pushes_on(self) -> bool:
         return self._push_size_m > 0.0 and self._push_prob > 0.0
 
     def _push_pending(self) -> bool:
@@ -403,8 +480,11 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     def _plan_push(self, num_envs: int, device, dtype) -> None:
         """At the first step of a phase: decide whether, when and where this phase's push happens."""
         self._push_start = self._push_end = -1
-        if not self.perturbs_actions or (self._event % _PHASES_PER_OBJECT) not in _PUSH_PHASES:
+        phase = self._event % _PHASES_PER_OBJECT
+        if not self._pushes_on or phase not in _PUSH_PHASES:
             return
+        if phase == 1 and self._current_object_idx == self._retry_block:
+            return  # the approaches of a retried block carry the miss and the retry; a push would blur both
         if torch.rand(1).item() >= self._push_prob:
             return
         room = self._events_dt[self._event] - _PUSH_END_MARGIN
@@ -425,6 +505,68 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         fraction = (self._step_count - self._push_start) / (self._push_end - self._push_start)
         return math.sin(math.pi * fraction) * self._push_peak
 
+    # ------------------------------------------------------------------
+    # Grasp retries (demonstrations of a failed grasp and its correction)
+    # ------------------------------------------------------------------
+
+    def _plan_miss(self, target_quat_w: torch.Tensor) -> None:
+        """At the start of the retried block's first approach: where each env's grasp will miss."""
+        num_envs, device, dtype = target_quat_w.shape[0], target_quat_w.device, target_quat_w.dtype
+        side = torch.rand(num_envs, device=device) < _RETRY_SIDE_SHARE
+        # The fingers close along the hand's local y axis; a side miss is offset along its local x, so the
+        # fingers come down beside the block (and may brush it) instead of landing on top of it.
+        across = quat_apply(target_quat_w, torch.tensor((1.0, 0.0, 0.0), device=device, dtype=dtype).expand(num_envs, 3))
+        across = across.clone()
+        across[:, 2] = 0.0
+        across = across / torch.linalg.norm(across, dim=-1, keepdim=True).clamp_min(1e-6)
+        sign = torch.where(torch.rand(num_envs, device=device) < 0.5, -1.0, 1.0).to(dtype)
+        side_dist = torch.empty(num_envs, device=device, dtype=dtype).uniform_(*_RETRY_SIDE_M)
+        side_offset = across * (sign * side_dist).unsqueeze(-1)
+        high_offset = torch.zeros(num_envs, 3, device=device, dtype=dtype)
+        high_offset[:, 2] = torch.empty(num_envs, device=device, dtype=dtype).uniform_(*_RETRY_HIGH_M)
+        self._miss_offset = torch.where(side.unsqueeze(-1), side_offset, high_offset)
+        self._miss_side = side
+
+    def _check_grasp(self, env, obj_pos_w: torch.Tensor) -> None:
+        """``_RETRY_CHECK_STEPS`` into the lift of the missed grasp: note which envs did grasp, start the back-off."""
+        robot = env.scene["robot"]
+        z_at_close = self._block_z_at_close if self._block_z_at_close is not None else obj_pos_w[:, 2]
+        self._check_rise = obj_pos_w[:, 2] - z_at_close
+        self._check_gap = robot.data.joint_pos[:, self._finger_joint_ids].sum(dim=-1)
+        self._not_missed = (self._check_rise > _RETRY_LIFTED_M) | (self._check_gap > _RETRY_HOLDING_GAP_M)
+        self._retry_stage = 1
+        self._backoff_steps = 0
+        self._steps_at_target = 0
+        # Re-aim at the block's current yaw: the missed grasp may have turned it.
+        self._gripper_down_yaw_w = None
+        self._gripper_down_yaw_offset_w = None
+
+    def attempt_info(self) -> list[dict] | None:
+        """Per env, how this round's grasp retry went, for the attempt log (None when retries are off)."""
+        if self._retry_prob <= 0.0:
+            return None
+        rows = []
+        for env_id in range(self._num_envs):
+            if self._retry_block < 0:
+                rows.append({"retry_block": None})
+                continue
+
+            def value(tensor, cast):
+                return None if tensor is None else cast(tensor[env_id].item())
+
+            missed = value(self._not_missed, bool)
+            rows.append(
+                {
+                    "retry_block": _OBJECT_NAMES[self._retry_block],
+                    "retry_miss": None if self._miss_side is None else ("side" if bool(self._miss_side[env_id].item()) else "high"),
+                    "retry_missed": None if missed is None else not missed,
+                    "retry_done": self._retry_stage == 2,
+                    "retry_block_rise_m": value(self._check_rise, lambda v: round(float(v), 4)),
+                    "retry_finger_gap_m": value(self._check_gap, lambda v: round(float(v), 4)),
+                }
+            )
+        return rows
+
     def get_action(self, env) -> torch.Tensor:
         robot = env.scene["robot"]
 
@@ -441,6 +583,15 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
             self._initial_ee_pos_w = self._ee_pos_w(robot).clone()
 
         phase_in_cycle = self._event % _PHASES_PER_OBJECT
+
+        # Grasp retry: the missed first grasp of this round's retried block, then the back-off.
+        retried_block = self._current_object_idx == self._retry_block
+        missing = retried_block and self._retry_stage == 0
+        if missing and phase_in_cycle == 2 and self._step_count == 0:
+            self._block_z_at_close = obj_pos_w[:, 2].clone()
+        if missing and phase_in_cycle == 3 and self._step_count == _RETRY_CHECK_STEPS:
+            self._check_grasp(env, obj_pos_w)
+        backing_off = retried_block and self._retry_stage == 1
 
         target_quat_w = self._gripper_down_quat_w(
             obj_quat_w,
@@ -466,7 +617,12 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         drop_pos_w[:, 0] += drop_dx
         drop_pos_w[:, 1] += drop_dy
 
-        if phase_in_cycle == 0:
+        if backing_off:
+            # Open, and go back to above where the block is now, ready for a second approach.
+            target_pos_w = grasp_anchor_w.clone()
+            target_pos_w[:, 2] = obj_pos_w[:, 2] + _RETRY_BACKOFF_Z
+            gripper_cmd = _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+        elif phase_in_cycle == 0:
             target_pos_w, gripper_cmd = self._phase_move_above_object(obj_pos_w, num_envs, device)
         elif phase_in_cycle == 1:
             target_pos_w, gripper_cmd = self._phase_approach_object(grasp_anchor_w, num_envs, device)
@@ -486,15 +642,20 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         else:
             target_pos_w, gripper_cmd = self._phase_retreat(drop_pos_w, num_envs, device)
 
-        if self._step_count == 0:
+        if self._step_count == 0 and not backing_off:
             self._plan_push(num_envs, device, target_pos_w.dtype)
+            if missing and phase_in_cycle == 1:
+                self._plan_miss(target_quat_w)
         self._update_target_reached(env, target_pos_w, target_quat_w)
         action = self._joint_position_franka_action(env, target_pos_w, target_quat_w, gripper_cmd)
         if not self.perturbs_actions:
             self.label_action = None
             return action
+        # The recorder stores this action toward the true target; the executed one may be pushed or miss.
         self.label_action = action
-        offset = self._push_offset()
+        offset = None if backing_off else self._push_offset()
+        if missing and phase_in_cycle in (1, 2) and self._miss_offset is not None:
+            offset = self._miss_offset if offset is None else offset + self._miss_offset
         if offset is None:
             return action
         return self._joint_position_franka_action(env, target_pos_w + offset, target_quat_w, gripper_cmd)
@@ -550,6 +711,17 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         if self._episode_done:
             return
 
+        if self._retry_stage == 1:
+            # Back-off after the missed grasp; then the normal approach, grasp and lift of the same block again.
+            self._backoff_steps += 1
+            there = self._backoff_steps >= _ADAPTIVE_MIN_STEPS and self._steps_at_target >= _ADAPTIVE_HOLD_STEPS
+            if self._backoff_steps >= _RETRY_BACKOFF_STEPS or there:
+                self._retry_stage = 2
+                self._event = self._current_object_idx * _PHASES_PER_OBJECT + 1
+                self._step_count = 0
+                self._steps_at_target = 0
+            return
+
         self._step_count += 1
         reached_early = (
             self._adaptive_phases
@@ -581,6 +753,17 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._push_start = self._push_end = -1
         self._push_peak = None
         self.label_action = None
+        # Grasp retry of the new round: which block (the same for every env), if any.
+        retry = self._retry_prob > 0.0 and torch.rand(1).item() < self._retry_prob
+        self._retry_block = int(torch.randint(0, len(_OBJECT_NAMES), (1,)).item()) if retry else -1
+        self._retry_stage = 0
+        self._backoff_steps = 0
+        self._miss_offset = None
+        self._miss_side = None
+        self._block_z_at_close = None
+        self._not_missed = None
+        self._check_rise = None
+        self._check_gap = None
         self._episode_done = False
         self._event = 0
         self._current_object_idx = 0
@@ -704,7 +887,13 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         """Where the timeline is, for logs: '<object>:<phase index>' (e.g. 'blue_block:4'), or 'done'."""
         if self._episode_done:
             return "done"
-        return f"{_OBJECT_NAMES[self._current_object_idx]}:{self._event % _PHASES_PER_OBJECT}"
+        name = _OBJECT_NAMES[self._current_object_idx]
+        if self._retry_stage == 1:
+            return f"{name}:backoff"
+        retried = self._current_object_idx == self._retry_block and self._retry_stage == 2
+        # 'r' marks the second approach, grasp and lift of a retried block (e.g. 'green_block:3r').
+        phase = self._event % _PHASES_PER_OBJECT
+        return f"{name}:{phase}{'r' if retried and phase <= 3 else ''}"
 
     @property
     def task_object_names(self) -> tuple[str, ...]:

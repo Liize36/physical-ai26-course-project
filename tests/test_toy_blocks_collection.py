@@ -163,6 +163,47 @@ def test_push_options() -> None:
         cp.parse_profile(data)
 
 
+def test_retry_options() -> None:
+    profile = cp.load_profile(PROFILE_DIR / "v2_retry.json")
+    assert profile.state_machine == {"adaptive_phases": True, "perturbation_cm": 1.5, "perturbation_prob": 0.5, "retry_prob": 0.8}
+    # v2_retry differs from the profile v1 was recorded with only in the retries, so the datasets can be combined.
+    v1 = json.loads((PROFILE_DIR / "v1_mix_perturb.json").read_text(encoding="utf-8"))
+    v2 = json.loads((PROFILE_DIR / "v2_retry.json").read_text(encoding="utf-8"))
+    for key in ("task", "objects", "light", "reference_weights"):
+        assert v2[key] == v1[key], key
+    data = json.loads((PROFILE_DIR / "v1_mix.json").read_text(encoding="utf-8"))
+    data["state_machine"] = {"retry_prob": 1}
+    assert cp.parse_profile(data).state_machine == {"retry_prob": 1.0}
+    for bad in (1.5, -0.1, True, "0.5"):
+        data["state_machine"] = {"retry_prob": bad}
+        with pytest.raises(cp.ProfileError, match="retry_prob"):
+            cp.parse_profile(data)
+
+
+def test_attempt_stats_retries(tmp_path: Path) -> None:
+    rows = [
+        # planned miss that missed, then succeeded / failed; planned miss that grasped after all; no retry
+        {"retry_block": "green_block", "retry_miss": "side", "retry_missed": True, "success": True},
+        {"retry_block": "green_block", "retry_miss": "high", "retry_missed": True, "success": False},
+        {"retry_block": "blue_block", "retry_miss": "side", "retry_missed": False, "success": False},
+        {"retry_block": None, "success": True},
+    ]
+    log = tmp_path / "r.jsonl"
+    lines = [{"type": "session", "seed": 1, "num_envs": 4}]
+    lines += [{"type": "attempt", "attempt": k + 1, "env_id": k, "steps": 2700, "seconds": 60.0, **row} for k, row in enumerate(rows)]
+    log.write_text("".join(json.dumps(r) + "\n" for r in lines))
+    summary = attempt_stats.summarize(attempt_stats.load_sessions([log]))
+    retries = summary["retries"]
+    assert (retries["planned"], retries["missed"]) == (3, 2)
+    assert retries["retry_success_rate"] == 0.5
+    assert retries["share_of_recorded_with_retry"] == 0.5  # 1 recorded with a retry, 1 without
+    assert retries["by_block"]["blue_block"] == {"planned": 1, "missed": 0, "recorded": 0, "retry_success_rate": None}
+    assert "Grasp retries" in attempt_stats.format_summary(summary)
+    # Logs without retries have no retry section.
+    plain = write_attempt_log(tmp_path / "p.jsonl", [[("broad", True)]])
+    assert attempt_stats.summarize(attempt_stats.load_sessions([plain]))["retries"] is None
+
+
 def test_comment_keys_are_allowed() -> None:
     data = json.loads((PROFILE_DIR / "v1_mix.json").read_text(encoding="utf-8"))
     data["_note"] = "x"

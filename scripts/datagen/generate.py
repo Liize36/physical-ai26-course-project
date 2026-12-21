@@ -262,11 +262,22 @@ class AttemptLog:
                 }
             )
 
-    def end_round(self, first_attempt: int, successes: list[bool], steps: int, reason: str | None, progress: str | None) -> None:
+    def end_round(
+        self,
+        first_attempt: int,
+        successes: list[bool],
+        steps: int,
+        reason: str | None,
+        progress: str | None,
+        extra: list[dict] | None = None,
+    ) -> None:
+        """``extra``: per env, fields the state machine adds (``attempt_info()``, e.g. how a grasp retry went)."""
         seconds = round(time.time() - self._round_start, 2)
         for env_id, success in enumerate(successes):
             record = {"type": "attempt", "attempt": first_attempt + env_id, **(self._round[env_id] if env_id < len(self._round) else {"env_id": env_id})}
             record.update({"success": bool(success), "steps": steps, "seconds": seconds, "abort_reason": reason, "stopped_at": progress})
+            if extra is not None and env_id < len(extra):
+                record.update(extra[env_id])
             self._write(record)
 
     def close(self, summary: dict) -> None:
@@ -417,14 +428,15 @@ def main():
     env.reset()
     sm.reset()
 
-    # Pushes (recovery demonstrations, a collection-profile option): the state machine executes a pushed action
-    # and offers the unpushed one as ``label_action``; only the LeRobot recorder can store that label.
+    # Pushes and grasp retries (collection-profile options): the state machine executes a pushed or deliberately
+    # missing action and offers the one toward the true target as ``label_action``; only the LeRobot recorder
+    # can store that label.
     record_labels = bool(getattr(sm, "perturbs_actions", False)) and bool(args_cli.record)
     if record_labels and not hasattr(env.recorder_manager, "set_action_labels"):
         raise ValueError(
-            "The collection profile turns on pushes (state_machine.perturbation_cm): recording them needs "
-            "--use_lerobot_recorder, which stores the state machine's unpushed action. Without it the pushed "
-            "actions would be recorded as the demonstration."
+            "The collection profile turns on pushes or grasp retries (state_machine.perturbation_cm / retry_prob): "
+            "recording them needs --use_lerobot_recorder, which stores the state machine's action toward the true "
+            "target. Without it the pushed or missing actions would be recorded as the demonstration."
         )
 
     fall_check_object_names = tuple(getattr(sm, "task_object_names", ()))
@@ -480,6 +492,8 @@ def main():
         while simulation_app.is_running() and not simulation_app.is_exiting() and not interrupted:
             with torch.inference_mode():
                 if sm.is_episode_done:
+                    # Read before _on_episode_done: it resets the state machine.
+                    round_info = sm.attempt_info() if hasattr(sm, "attempt_info") else None
                     (
                         next_episode_idx,
                         current_recorded_demo_count,
@@ -497,7 +511,7 @@ def main():
                         start_record_state,
                     )
                     if attempt_log is not None:
-                        attempt_log.end_round(cnt, successes, round_steps, abort_reason, stopped_at or "done")
+                        attempt_log.end_round(cnt, successes, round_steps, abort_reason, stopped_at or "done", round_info)
                     for success in successes:
                         if success:
                             print(f"\033[92m[Data Usage]{cnt}/{len(episodes)} success.\033[0m")
