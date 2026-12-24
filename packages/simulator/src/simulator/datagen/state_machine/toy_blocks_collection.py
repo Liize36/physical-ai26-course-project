@@ -153,7 +153,7 @@ _PUSH_MIN_STEPS = 20  # skip the push when the phase leaves less room than this
 _PUSH_MAX_START = 20
 _PUSH_END_MARGIN = 5
 
-# Optional grasp retries (collection profile ``"state_machine": {"retry_prob": 0.8}``): demonstrations of a
+# Optional grasp retries (collection profile ``"state_machine": {"retry_prob": 1.0}``): demonstrations of a
 # failed grasp and its correction. A scripted grasp almost never fails, so a policy trained on it has never
 # seen what to do after closing the gripper beside a block; in rollouts it then lifts the empty gripper and
 # carries on. In a share ``retry_prob`` of the rounds, one block (chosen at random, the same for all envs: they

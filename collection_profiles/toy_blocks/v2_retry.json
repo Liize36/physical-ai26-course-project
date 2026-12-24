@@ -1,12 +1,12 @@
 {
   "_comment": [
-    "Same as v1_mix_perturb.json (positions, light, wording, pushes), plus grasp retries: in 80% of the rounds",
+    "Same as v1_mix_perturb.json (positions, light, wording, pushes), plus grasp retries: in every round",
     "one block (random, the same for every env of the round) gets a deliberately missed first grasp, beside the",
     "block or above it. The state machine notices that the block did not rise, opens the gripper, backs off,",
     "re-aims and grasps again. The dataset records the action toward the true grasp during the miss, so it shows",
     "noticing and correcting a failed grasp, not aiming beside the block. Envs whose miss grasped the block after",
     "all are not recorded. Meant to complement toyblocks-v1 (single grasps only): same scenes, same demonstration",
-    "style, so the two datasets can be trained on together. Needs the LeRobot recorder (collect.sh uses it)."
+    "style, so the two datasets can be trained on together (train on both: v2 alone has no first-try grasps). Needs the LeRobot recorder (collect.sh uses it)."
   ],
   "profile_version": 1,
   "name": "v2_retry",
@@ -124,6 +124,6 @@
     "adaptive_phases": true,
     "perturbation_cm": 1.5,
     "perturbation_prob": 0.5,
-    "retry_prob": 0.8
+    "retry_prob": 1.0
   }
 }

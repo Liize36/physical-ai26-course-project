@@ -165,7 +165,7 @@ def test_push_options() -> None:
 
 def test_retry_options() -> None:
     profile = cp.load_profile(PROFILE_DIR / "v2_retry.json")
-    assert profile.state_machine == {"adaptive_phases": True, "perturbation_cm": 1.5, "perturbation_prob": 0.5, "retry_prob": 0.8}
+    assert profile.state_machine == {"adaptive_phases": True, "perturbation_cm": 1.5, "perturbation_prob": 0.5, "retry_prob": 1.0}
     # v2_retry differs from the profile v1 was recorded with only in the retries, so the datasets can be combined.
     v1 = json.loads((PROFILE_DIR / "v1_mix_perturb.json").read_text(encoding="utf-8"))
     v2 = json.loads((PROFILE_DIR / "v2_retry.json").read_text(encoding="utf-8"))

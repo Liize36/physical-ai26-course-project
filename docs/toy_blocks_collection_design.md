@@ -178,9 +178,11 @@ correction:
 - **Time.** One retry adds about 4 s to a 41 s demonstration; there is at most one per episode, so the
   demonstration stays well inside the 60 s evaluation episode.
 
-`v2_retry.json` is `v1_mix_perturb` (the profile of `toyblocks-v1`) with `retry_prob` 0.8. Positions,
+`v2_retry.json` is `v1_mix_perturb` (the profile of `toyblocks-v1`) with `retry_prob` 1.0: every round plans one miss, so almost every
+recorded episode shows a retry; the first-try grasps come from `toyblocks-v1`. Positions,
 light, wording, pushes and the demonstration style are unchanged, so the two datasets can be trained
-on together: `toyblocks-v1` provides first-try grasps, `toyblocks-v2-retry` mostly retries. The
+on together: `toyblocks-v1` provides first-try grasps, `toyblocks-v2-retry` retries. `toyblocks-v2-retry` is not
+meant to be trained on alone: without v1 a policy would only have seen a first grasp that misses. The
 attempt log records, per attempt, the block, the kind of miss, whether it missed, the block's rise and
 the finger gap at the check (`retry_*` fields); `attempt_stats.py` summarises them.
 
