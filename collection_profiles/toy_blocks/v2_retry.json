@@ -2,7 +2,7 @@
   "_comment": [
     "Same as v1_mix_perturb.json (positions, light, wording, pushes), plus grasp retries: in every round",
     "one block (random, the same for every env of the round) gets a deliberately missed first grasp: down to the",
-    "normal grasp height but 3-7 cm beside the block (per block), so the fingers close next to it. The state machine notices",
+    "normal grasp height but 3-8 cm beside the block (per block), so the fingers close next to it. The state machine notices",
     "that the block did not rise, opens the gripper, backs off, re-aims and grasps again. During the miss the",
     "dataset records what a careful demonstrator would do (move to the block with the gripper open; once the",
     "fingers closed on nothing, open and back off), so it never shows closing while misaligned. Envs whose miss grasped the block after",

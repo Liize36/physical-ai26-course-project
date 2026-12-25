@@ -184,9 +184,12 @@ _PUSH_END_MARGIN = 5
 #   red (triangle)    at most 3.2 cm (+) / 5.1 cm (-)
 # A finger is about 2 cm wide, so it clears the block from (short side + 1 cm) on; the ranges start 0.6-1 cm
 # beyond that. The former 3-4.5 cm on a random side for every block still grasped blue 16 times out of 16.
+# Blue has 1 cm more: the hand can stop up to 1 cm short of the offset, and at 6-7 cm a finger then touched the end
+# of the cylinder in 7 of 32 logged misses and set it rolling, by up to 50 cm. A cylinder that rolls off the table
+# ends the round for every env (2 of the first 3 blue rounds of the recording).
 _RETRY_SIDE_M: dict[str, tuple[float, float]] = {
     "green_block": (-0.040, -0.030),
-    "blue_block": (-0.070, -0.060),
+    "blue_block": (-0.078, -0.070),
     "red_block": (0.048, 0.060),
 }
 _RETRY_CHECK_STEPS = 30  # lift steps before the state machine checks the grasp (0.5 s at 60 Hz)

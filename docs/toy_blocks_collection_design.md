@@ -163,11 +163,13 @@ correction:
   share the block and the timing; the size of the miss is drawn per environment.
 - **The miss.** The executed approach and close go down to the normal grasp height, but beside the
   block, across the fingers' closing direction: the fingers come down next to the block and may brush
-  and nudge it, as in the rollouts. The offset from the grasp point is 3–4 cm for green, 6–7 cm for
+  and nudge it, as in the rollouts. The offset from the grasp point is 3–4 cm for green, 7–7.8 cm for
   blue and 4.8–6 cm for red, always toward the side where the block reaches less far from the grasp
   point. The side is defined in the block's own frame, so it turns with the block. The sizes come from
   the block meshes at their simulated poses in the hand frame (a finger clears green from 2 cm, blue
-  from 5.4 cm and red from 4.2 cm on). A miss that closes in the air above the block was considered
+  from 5.4 cm and red from 4.2 cm on; the hand can stop up to 1 cm short, and with 6–7 cm for blue a
+  finger touched the cylinder's end in 7 of 32 logged misses and set it rolling, sometimes off the table,
+  which ends the round for every environment). A miss that closes in the air above the block was considered
   and dropped, because policies do not fail that way.
 - **Trade-off: one fixed side per block.** The data shows each block missed on one side only. Missing
   on the long side as well would need offsets of about 6–8 cm, close to the smallest distance between
