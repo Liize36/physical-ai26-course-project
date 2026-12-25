@@ -166,9 +166,10 @@ def dataset_card(repo_id: str, info: dict, collection: dict) -> str:
         lines.append("  pushed action that was executed, so the data shows how to return to the path.")
     if collection.get("retries"):
         shares = ", ".join(f"{name} {prob:.0%} of the rounds" for name, prob in collection["retries"].items())
-        lines.append(f"- Grasp retries ({shares}): one block's first grasp missed on purpose (beside the block or above it);")
+        lines.append(f"- Grasp retries ({shares}): one block's first grasp missed on purpose (at grasp height, 3-4.5 cm beside the block);")
         lines.append("  the arm noticed that the block did not rise, opened, backed off and grasped again. During the missed")
-        lines.append("  approach the `action` column holds the action toward the true grasp. Episodes whose planned miss grasped")
+        lines.append("  approach and close the `action` column moves toward the true grasp with the gripper open, and from the")
+        lines.append("  empty close on it opens and backs off: it never closes while misaligned. Episodes whose planned miss grasped")
         lines.append("  the block after all were not recorded. `collection_logs/attempts_*.jsonl` lists, per attempt, the block")
         lines.append("  and the kind of miss (`retry_block`, `retry_miss`).")
     attempts = collection.get("attempts")

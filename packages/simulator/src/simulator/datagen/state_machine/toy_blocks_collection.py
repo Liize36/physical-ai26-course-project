@@ -157,19 +157,21 @@ _PUSH_END_MARGIN = 5
 # failed grasp and its correction. A scripted grasp almost never fails, so a policy trained on it has never
 # seen what to do after closing the gripper beside a block; in rollouts it then lifts the empty gripper and
 # carries on. In a share ``retry_prob`` of the rounds, one block (chosen at random, the same for all envs: they
-# run in lockstep) gets a deliberately missed first grasp: the executed approach and close aim beside the
-# block (``side``, which may touch and nudge it, as policies do) or above it (``high``, closing on air),
-# per env at random. ``_RETRY_CHECK_STEPS`` into the lift the state machine looks: if the block has not risen
-# and the fingers closed on nothing, the arm opens the gripper and backs off to ``_RETRY_BACKOFF_Z`` above the
-# block's current position (re-aiming at its current yaw), then approaches, grasps and lifts again with the
-# normal phases. During the missed approach and close the recorder stores the action toward the true grasp
-# (as for pushes), so the dataset never teaches aiming beside the block; the miss, the noticing and the retry
-# are what it shows. An env whose deliberate miss grasped the block after all ("not missed") cannot show a
-# retry: it is not recorded. One retry per episode keeps the demonstration well inside the 60 s evaluation
-# episode (about 4 s longer than one without).
-_RETRY_SIDE_SHARE = 0.5  # share of the misses aimed beside the block; the others close above it
-_RETRY_SIDE_M = (0.030, 0.045)  # side miss: offset across the closing direction of the fingers, m
-_RETRY_HIGH_M = (0.06, 0.09)  # high miss: the approach and close aim this much higher, m
+# run in lockstep) gets a deliberately missed first grasp, as a policy misses: the executed approach and
+# close go down to the normal grasp height but beside the block, so the fingers close next to it and may
+# brush and nudge it. (A miss that closes in the air above the block is not used: policies do not fail that
+# way.) ``_RETRY_CHECK_STEPS`` into the lift the state machine looks: if the block has not risen and the
+# fingers closed on nothing, the arm opens the gripper and backs off to ``_RETRY_BACKOFF_Z`` above the block's
+# current position (re-aiming at its current yaw), then approaches, grasps and lifts again with the normal
+# phases.
+# Labels (what the recorder stores, see ``_retry_label``): the action an attentive demonstrator would take in
+# each recorded state, not the scripted miss. During the missed approach and close: move toward the true
+# grasp with the gripper kept OPEN, so the dataset never shows closing while misaligned. From the start of
+# the lift (the fingers have closed on nothing): open and back off, which the back-off then does. The miss
+# itself, the empty fingers, the back-off and the second grasp are what the dataset shows. An env whose
+# deliberate miss grasped the block after all ("not missed") cannot show a retry: it is not recorded. One
+# retry per episode keeps the demonstration well inside the 60 s evaluation episode (about 4 s longer).
+_RETRY_SIDE_M = (0.030, 0.045)  # miss offset across the closing direction of the fingers, m
 _RETRY_CHECK_STEPS = 30  # lift steps before the state machine checks the grasp (0.5 s at 60 Hz)
 _RETRY_LIFTED_M = 0.015  # block risen more than this since the close: grasped
 _RETRY_HOLDING_GAP_M = 0.01  # finger gap wider than this at the check: something is between the fingers
@@ -319,7 +321,6 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._retry_stage: int = 0  # 0 before the check, 1 backing off, 2 after the back-off
         self._backoff_steps: int = 0
         self._miss_offset: torch.Tensor | None = None  # (num_envs, 3) aim offset of the missed grasp, m
-        self._miss_side: torch.Tensor | None = None  # (num_envs,) bool: side miss (else high)
         self._block_z_at_close: torch.Tensor | None = None  # (num_envs,) block height when the close started
         self._not_missed: torch.Tensor | None = None  # (num_envs,) bool: the deliberate miss grasped the block
         self._check_rise: torch.Tensor | None = None  # (num_envs,) block rise at the check, m (attempt log)
@@ -510,22 +511,20 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
     # ------------------------------------------------------------------
 
     def _plan_miss(self, target_quat_w: torch.Tensor) -> None:
-        """At the start of the retried block's first approach: where each env's grasp will miss."""
+        """At the start of the retried block's first approach: where each env's grasp will miss.
+
+        Only sideways, at the normal grasp height: the fingers close along the hand's local y axis, and the
+        offset is along its local x, so they come down beside the block (and may brush it) instead of
+        landing on top of it.
+        """
         num_envs, device, dtype = target_quat_w.shape[0], target_quat_w.device, target_quat_w.dtype
-        side = torch.rand(num_envs, device=device) < _RETRY_SIDE_SHARE
-        # The fingers close along the hand's local y axis; a side miss is offset along its local x, so the
-        # fingers come down beside the block (and may brush it) instead of landing on top of it.
         across = quat_apply(target_quat_w, torch.tensor((1.0, 0.0, 0.0), device=device, dtype=dtype).expand(num_envs, 3))
         across = across.clone()
         across[:, 2] = 0.0
         across = across / torch.linalg.norm(across, dim=-1, keepdim=True).clamp_min(1e-6)
         sign = torch.where(torch.rand(num_envs, device=device) < 0.5, -1.0, 1.0).to(dtype)
         side_dist = torch.empty(num_envs, device=device, dtype=dtype).uniform_(*_RETRY_SIDE_M)
-        side_offset = across * (sign * side_dist).unsqueeze(-1)
-        high_offset = torch.zeros(num_envs, 3, device=device, dtype=dtype)
-        high_offset[:, 2] = torch.empty(num_envs, device=device, dtype=dtype).uniform_(*_RETRY_HIGH_M)
-        self._miss_offset = torch.where(side.unsqueeze(-1), side_offset, high_offset)
-        self._miss_side = side
+        self._miss_offset = across * (sign * side_dist).unsqueeze(-1)
 
     def _check_grasp(self, env, obj_pos_w: torch.Tensor) -> None:
         """``_RETRY_CHECK_STEPS`` into the lift of the missed grasp: note which envs did grasp, start the back-off."""
@@ -558,7 +557,7 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
             rows.append(
                 {
                     "retry_block": _OBJECT_NAMES[self._retry_block],
-                    "retry_miss": None if self._miss_side is None else ("side" if bool(self._miss_side[env_id].item()) else "high"),
+                    "retry_miss": None if self._miss_offset is None else "side",
                     "retry_missed": None if missed is None else not missed,
                     "retry_done": self._retry_stage == 2,
                     "retry_block_rise_m": value(self._check_rise, lambda v: round(float(v), 4)),
@@ -617,10 +616,12 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         drop_pos_w[:, 0] += drop_dx
         drop_pos_w[:, 1] += drop_dy
 
+        # Back-off point: above where the block is now, ready for a second, vertical approach.
+        backoff_pos_w = grasp_anchor_w.clone()
+        backoff_pos_w[:, 2] = obj_pos_w[:, 2] + _RETRY_BACKOFF_Z
+
         if backing_off:
-            # Open, and go back to above where the block is now, ready for a second approach.
-            target_pos_w = grasp_anchor_w.clone()
-            target_pos_w[:, 2] = obj_pos_w[:, 2] + _RETRY_BACKOFF_Z
+            target_pos_w = backoff_pos_w
             gripper_cmd = _constant_gripper(num_envs, device, _GRIPPER_OPEN)
         elif phase_in_cycle == 0:
             target_pos_w, gripper_cmd = self._phase_move_above_object(obj_pos_w, num_envs, device)
@@ -653,9 +654,25 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
             return action
         # The recorder stores this action toward the true target; the executed one may be pushed or miss.
         self.label_action = action
+        missing_now = missing and not backing_off
+        if missing_now and phase_in_cycle in (1, 2) and self._miss_offset is not None:
+            # The missed approach and close: the label moves toward the true grasp and keeps the gripper open
+            # (closing while misaligned is the failure the data must not teach); the executed action goes down
+            # beside the block and closes there.
+            open_cmd = _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+            self.label_action = self._joint_position_franka_action(env, target_pos_w, target_quat_w, open_cmd)
+            offset = self._miss_offset
+            push = self._push_offset()
+            if push is not None:
+                offset = offset + push
+            return self._joint_position_franka_action(env, target_pos_w + offset, target_quat_w, gripper_cmd)
+        if missing_now and phase_in_cycle == 3:
+            # The fingers have closed on nothing: the label already opens and backs off; the executed action
+            # lifts until the check notices, as a demonstrator needs a moment to see the block stay behind.
+            open_cmd = _constant_gripper(num_envs, device, _GRIPPER_OPEN)
+            self.label_action = self._joint_position_franka_action(env, backoff_pos_w, target_quat_w, open_cmd)
+            return action
         offset = None if backing_off else self._push_offset()
-        if missing and phase_in_cycle in (1, 2) and self._miss_offset is not None:
-            offset = self._miss_offset if offset is None else offset + self._miss_offset
         if offset is None:
             return action
         return self._joint_position_franka_action(env, target_pos_w + offset, target_quat_w, gripper_cmd)
@@ -759,7 +776,6 @@ class ToyBlocksCollectionStateMachine(StateMachineBase):
         self._retry_stage = 0
         self._backoff_steps = 0
         self._miss_offset = None
-        self._miss_side = None
         self._block_z_at_close = None
         self._not_missed = None
         self._check_rise = None

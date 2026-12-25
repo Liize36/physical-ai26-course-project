@@ -160,19 +160,25 @@ correction:
 
 - **Which rounds and blocks.** In a share `retry_prob` of the rounds, one block, chosen at random,
   gets a deliberately missed first grasp. All environments of a round run in lockstep (§3.4), so they
-  share the block and the timing; the kind and size of the miss is drawn per environment.
-- **The miss.** The executed approach and close aim beside the block (3–4.5 cm across the fingers'
-  closing direction, so the fingers come down beside the block and may brush and nudge it, as in the
-  rollouts) or above it (6–9 cm higher, closing on air), half and half.
+  share the block and the timing; the direction and size of the miss are drawn per environment.
+- **The miss.** The executed approach and close go down to the normal grasp height, but 3–4.5 cm
+  beside the block, across the fingers' closing direction: the fingers come down next to the block and
+  may brush and nudge it, as in the rollouts. A miss that closes in the air above the block was
+  considered and dropped, because policies do not fail that way.
 - **Noticing it.** 30 steps (0.5 s) into the lift, the block has not risen more than 1.5 cm and the
   fingers have closed to less than 1 cm apart.
 - **The correction.** The arm opens the gripper and backs off to 10 cm above the block's current
   position, re-aiming at its current yaw. The back-off ends as soon as the hand is there and at rest
   (at most 90 steps). The normal approach, grasp and lift of the same block follow, then the rest of
   the episode.
-- **Labels.** During the missed approach and close, the dataset records the action toward the true
-  grasp (the same mechanism as the pushes, §3.5), so it never teaches aiming beside the block. What it
-  shows is the miss, the empty lift, the back-off and the second grasp.
+- **Labels.** The dataset records, in every state, what an attentive demonstrator would do, not the
+  scripted miss (the same mechanism as the pushes, §3.5). During the missed approach and close: move
+  toward the true grasp with the gripper kept open. Recording the scripted close there would teach the
+  very failure seen in the rollouts, closing while misaligned. From the start of the lift, when the
+  fingers have closed on nothing: open and back off. The executed lift lasts until the check, so the
+  states show the empty fingers and the block left behind; the labels already show the reaction. What
+  the dataset shows is thus a hand off target being corrected, an empty close being undone, and the
+  second grasp.
 - **What is recorded.** Success is unchanged: all three blocks in the box. An environment whose
   planned miss grasped the block after all shows no retry; it is not recorded.
 - **Time.** One retry adds about 4 s to a 41 s demonstration; there is at most one per episode, so the
@@ -183,7 +189,7 @@ recorded episode shows a retry; the first-try grasps come from `toyblocks-v1`. P
 light, wording, pushes and the demonstration style are unchanged, so the two datasets can be trained
 on together: `toyblocks-v1` provides first-try grasps, `toyblocks-v2-retry` retries. `toyblocks-v2-retry` is not
 meant to be trained on alone: without v1 a policy would only have seen a first grasp that misses. The
-attempt log records, per attempt, the block, the kind of miss, whether it missed, the block's rise and
+attempt log records, per attempt, the block, whether the miss missed, the block's rise and
 the finger gap at the check (`retry_*` fields); `attempt_stats.py` summarises them.
 
 **Why not retry after natural failures.** The environments of a round share one timeline. A retry
