@@ -180,6 +180,65 @@ def test_retry_options() -> None:
             cp.parse_profile(data)
 
 
+def _state_machine_parts() -> dict:
+    """The retry constants and pure helpers of the state machine, read with ast (the module needs Isaac Lab to import)."""
+    torch = pytest.importorskip("torch")
+    path = ROOT / "packages/simulator/src/simulator/datagen/state_machine/toy_blocks_collection.py"
+    names = {"_RETRY_SIDE_M", "_RETRY_BACKOFF_Z", "_GRASP_YAW_OFFSET_PER_OBJECT", "_miss_offset_w", "_yaw_from_quat_wxyz", "_descent_stopped", "_RETRY_DESCENT_TOL"}
+    nodes = []
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        targets = node.targets if isinstance(node, ast.Assign) else [getattr(node, "target", None)]
+        if getattr(node, "name", None) in names or any(isinstance(t, ast.Name) and t.id in names for t in targets):
+            nodes.append(node)
+    scope = {"torch": torch, "math": math}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)  # noqa: S102
+    assert names <= set(scope)
+    return scope
+
+
+def test_retry_miss_clears_the_block() -> None:
+    sm = _state_machine_parts()
+    # Measured reach of each block past the grasp point (m), toward - and + along its grasp axis (see _RETRY_SIDE_M).
+    reach = {"green_block": (0.010, 0.046), "blue_block": (0.044, 0.057), "red_block": (0.051, 0.032)}
+    half_finger = 0.010
+    assert set(sm["_RETRY_SIDE_M"]) == set(BLOCKS)
+    for name, (low, high) in sm["_RETRY_SIDE_M"].items():
+        assert low < high and low * high > 0, name  # one side only
+        minus, plus = reach[name]
+        assert (low > 0) == (plus < minus), name  # the shorter side
+        assert min(abs(low), abs(high)) >= min(minus, plus) + half_finger + 0.005, name
+        assert max(abs(low), abs(high)) < 0.08, name  # below the smallest distance between two block centres
+    # Back-off: fingertips (11.3 cm below the hand frame) at least 5 cm above the highest block top (3.5 cm above its root).
+    assert sm["_RETRY_BACKOFF_Z"] - 0.113 - 0.035 >= 0.05
+
+
+def test_retry_miss_turns_with_the_block() -> None:
+    sm = _state_machine_parts()
+    torch = sm["torch"]
+    yaws = torch.tensor([0.0, 0.7, math.pi / 2, math.pi, -2.0])
+    quats = torch.stack((torch.cos(yaws / 2), torch.zeros(5), torch.zeros(5), torch.sin(yaws / 2)), dim=-1)
+    measured = sm["_yaw_from_quat_wxyz"](quats)
+    for name, yaw_offset in sm["_GRASP_YAW_OFFSET_PER_OBJECT"].items():
+        distance = torch.full((5,), sm["_RETRY_SIDE_M"][name][0])
+        offset = sm["_miss_offset_w"](measured, yaw_offset, distance)
+        assert torch.all(offset[:, 2] == 0.0)  # at the normal grasp height
+        assert torch.allclose(torch.linalg.norm(offset, dim=-1), distance.abs())
+        # Back in the block's frame every env has the same offset: along the grasp axis, on the same side.
+        c, s = torch.cos(yaws), torch.sin(yaws)
+        local = torch.stack((c * offset[:, 0] + s * offset[:, 1], -s * offset[:, 0] + c * offset[:, 1]), dim=-1)
+        expected = distance[0] * torch.tensor([math.cos(yaw_offset), math.sin(yaw_offset)])
+        assert torch.allclose(local, expected.expand(5, 2), atol=1e-6), name
+
+
+def test_retry_second_approach_waits_for_every_env() -> None:
+    sm = _state_machine_parts()
+    torch, tol = sm["torch"], sm["_RETRY_DESCENT_TOL"]
+    lowest = torch.tensor([0.50, 0.48])
+    assert not sm["_descent_stopped"](lowest, torch.tensor([0.50, 0.478]), tol)  # one env still 2 mm per step down
+    assert sm["_descent_stopped"](lowest, torch.tensor([0.50, 0.4799]), tol)  # both at rest (0.1 mm creep)
+    assert sm["_descent_stopped"](lowest, torch.tensor([0.51, 0.48]), tol)  # pushed up again: not descending
+
+
 def test_attempt_stats_retries(tmp_path: Path) -> None:
     rows = [
         # planned miss that missed, then succeeded / failed; planned miss that grasped after all; no retry

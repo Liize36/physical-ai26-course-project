@@ -160,17 +160,28 @@ correction:
 
 - **Which rounds and blocks.** In a share `retry_prob` of the rounds, one block, chosen at random,
   gets a deliberately missed first grasp. All environments of a round run in lockstep (§3.4), so they
-  share the block and the timing; the direction and size of the miss are drawn per environment.
-- **The miss.** The executed approach and close go down to the normal grasp height, but 3–4.5 cm
-  beside the block, across the fingers' closing direction: the fingers come down next to the block and
-  may brush and nudge it, as in the rollouts. A miss that closes in the air above the block was
-  considered and dropped, because policies do not fail that way.
+  share the block and the timing; the size of the miss is drawn per environment.
+- **The miss.** The executed approach and close go down to the normal grasp height, but beside the
+  block, across the fingers' closing direction: the fingers come down next to the block and may brush
+  and nudge it, as in the rollouts. The offset from the grasp point is 3–4 cm for green, 6–7 cm for
+  blue and 4.8–6 cm for red, always toward the side where the block reaches less far from the grasp
+  point. The side is defined in the block's own frame, so it turns with the block. The sizes come from
+  the block meshes at their simulated poses in the hand frame (a finger clears green from 2 cm, blue
+  from 5.4 cm and red from 4.2 cm on). A miss that closes in the air above the block was considered
+  and dropped, because policies do not fail that way.
+- **Trade-off: one fixed side per block.** The data shows each block missed on one side only. Missing
+  on the long side as well would need offsets of about 6–8 cm, close to the smallest distance between
+  two blocks (8 cm), so the fingers could hit or grasp a neighbour. The correction itself (open, back
+  off, re-aim, grasp) does not depend on the side.
 - **Noticing it.** 30 steps (0.5 s) into the lift, the block has not risen more than 1.5 cm and the
   fingers have closed to less than 1 cm apart.
-- **The correction.** The arm opens the gripper and backs off to 10 cm above the block's current
-  position, re-aiming at its current yaw. The back-off ends as soon as the hand is there and at rest
+- **The correction.** The arm opens the gripper and backs off until the hand is 20 cm above the block's
+  current position (fingertips, 11.3 cm below the hand frame, at least 5 cm above the block's top, so
+  that re-aiming does not push the block), re-aiming at its current yaw. The back-off ends as soon as the hand is there and at rest
   (at most 90 steps). The normal approach, grasp and lift of the same block follow, then the rest of
-  the episode.
+  the episode. This second approach ends as soon as the hand stops going down in every environment
+  (at most 100 steps): it starts 10 cm lower than a first approach, and with the full duration the hand
+  kept pressing on the table, slid sideways and pushed the red block by up to 4.7 cm.
 - **Labels.** The dataset records, in every state, what an attentive demonstrator would do, not the
   scripted miss (the same mechanism as the pushes, §3.5). During the missed approach and close: move
   toward the true grasp with the gripper kept open. Recording the scripted close there would teach the
@@ -191,6 +202,13 @@ on together: `toyblocks-v1` provides first-try grasps, `toyblocks-v2-retry` retr
 meant to be trained on alone: without v1 a policy would only have seen a first grasp that misses. The
 attempt log records, per attempt, the block, whether the miss missed, the block's rise and
 the finger gap at the check (`retry_*` fields); `attempt_stats.py` summarises them.
+
+**What the first pilot changed.** The first version (seed 22, 40 attempts) missed 3–4.5 cm to a random
+side or 6–9 cm above the block, and backed off to a hand height of 10 cm. Only 15 of 40 planned misses
+missed (blue 0 of 16), and none of the red retries succeeded: the hand frame is 11.3 cm above the
+fingertips, so the raised misses still grasped blue and red every time, and the back-off left the fingertips on the
+table, where re-aiming pushed the block away. The offsets and the back-off height above were set from
+logged hand and block poses.
 
 **Why not retry after natural failures.** The environments of a round share one timeline. A retry
 triggered by one environment's failed grasp would make every other environment open its gripper and
